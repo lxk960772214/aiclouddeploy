@@ -214,6 +214,7 @@ class GPUTopologyInfo:
     numa_node: int
     connected_rdma: List[str] = field(default_factory=list)  # 连接的RDMA设备
     nvlink_connections: List[int] = field(default_factory=list)  # NVLink连接的GPU索引
+    nvlink_active_links: int = 0  # 激活的NVLink链路条数（topo -m 取不到对端时据此判断有无NVLink）
 
     def to_dict(self) -> Dict:
         return {
@@ -222,8 +223,23 @@ class GPUTopologyInfo:
             "pci_address": self.pci_address,
             "numa_node": self.numa_node,
             "connected_rdma": self.connected_rdma,
-            "nvlink_connections": self.nvlink_connections
+            "nvlink_connections": self.nvlink_connections,
+            "nvlink_active_links": self.nvlink_active_links
         }
+
+
+def normalize_pci_address(address: str) -> str:
+    """把 PCI 地址归一成 sysfs 口径（0000:2a:00.0：4 位 domain、小写）
+
+    nvidia-smi 给的是 16 位 domain 加大写字母（00000000:2A:00.0），直接拼进
+    /sys/bus/pci/devices/ 会找不到设备；有的版本只给不带 domain 的短形态（2A:00.0）
+    """
+    parts = address.strip().lower().split(":")
+    if len(parts) == 2:
+        parts.insert(0, "0000")
+    if len(parts) == 3:
+        parts[0] = parts[0][-4:].rjust(4, "0")
+    return ":".join(parts)
 
 
 @dataclass

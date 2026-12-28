@@ -24,13 +24,38 @@ class NCCLMultiNodeTest(BaseStep):
     supports_batch = False
     can_skip = True
     timeout = 3600  # 60分钟（含编译时间）
+    skip_if_configured = False  # 测试步骤: 始终运行, 不因测试工具已存在而跳过
 
-    TEST_ITEMS = ['all_reduce_perf', 'all_gather_perf', 'alltoall_perf']
+    DEFAULT_TEST_ITEMS = ['all_reduce_perf', 'all_gather_perf', 'alltoall_perf', 'reduce_scatter_perf']
 
     def _get_test_config(self):
         if hasattr(self, 'versions') and self.versions and hasattr(self.versions, 'test_packages'):
             return self.versions.test_packages
         return None
+
+    def _test_items(self):
+        """要测的原语：配置了 nccl_multi_test_items 就按配置，否则用默认的四个"""
+        items = getattr(self._get_test_config(), "nccl_multi_test_items", None) if self._get_test_config() else None
+        return list(items) if items else list(self.DEFAULT_TEST_ITEMS)
+
+    def _check_peermem(self, hosts: List[str]) -> List[str]:
+        """检查各节点是否加载了 nvidia-peermem，返回没有加载的节点
+
+        没有它，GPU 之间的跨机通信要绕经主机内存中转，带宽可能只有正常值的三分之一。
+        这时的测试结果偏低是配置问题，不能据此判断网络或硬件有问题。
+        """
+        missing = []
+        for host in hosts:
+            result = self.execute_on_host(host, "lsmod | grep -q '^nvidia_peermem' && echo loaded || echo missing")
+            self._assert_connected(host, result)
+            if "loaded" not in result.get("stdout", ""):
+                missing.append(host)
+        if missing:
+            self.logger.warning(
+                f"以下节点没有加载 nvidia-peermem: {missing}。跨节点通信会绕经主机内存，带宽会明显偏低，"
+                "属于配置问题而不是网络或硬件问题。修复：在这些节点上 modprobe nvidia-peermem，"
+                "并写入 /etc/modprobe.d/nvidia-peermem.conf 固化")
+        return missing
 
     def _get_build_dir(self) -> str:
         config = self._get_test_config()
@@ -81,6 +106,7 @@ class NCCLMultiNodeTest(BaseStep):
     def _get_gpu_count(self, host: str) -> int:
         count_cmd = "nvidia-smi --query-gpu=count --format=csv,noheader | head -1"
         result = self.execute_on_host(host, count_cmd)
+        self._assert_connected(host, result)
         if result.get("success"):
             return int(result.get("stdout", "0").strip())
         return 0
@@ -88,6 +114,7 @@ class NCCLMultiNodeTest(BaseStep):
     def _get_compute_cap(self, host: str) -> Optional[int]:
         cap_cmd = "nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1"
         cap_result = self.execute_on_host(host, cap_cmd)
+        self._assert_connected(host, cap_result)
         if cap_result.get("success"):
             cap_str = cap_result.get("stdout", "").strip().replace(".", "")
             return int(cap_str) if cap_str.isdigit() else None
@@ -419,7 +446,7 @@ class NCCLMultiNodeTest(BaseStep):
 
     def _upload_and_unzip(self, host: str, local_path: str, toolkit_dir: str, zip_name: str) -> bool:
         """上传并解压工具包"""
-        self.execute_on_host(host, f"mkdir -p {toolkit_dir}")
+        self._ensure_remote_dirs(host, toolkit_dir)
 
         check_cmd = f"test -d {toolkit_dir}/{zip_name.replace('.zip', '').replace('.tar.gz', '').replace('.tar', '')} && echo 'exists' || echo 'not_exists'"
         check_result = self.execute_on_host(host, check_cmd)
@@ -486,7 +513,7 @@ class NCCLMultiNodeTest(BaseStep):
 
         # 编译OpenMPI，直接安装到toolkit_dir
         self.logger.info(f"[{host}] 编译OpenMPI (安装路径: {install_dir})...")
-        self.execute_on_host(host, f"mkdir -p {install_dir} {log_dir}")
+        self._ensure_remote_dirs(host, install_dir, log_dir)
 
         cuda_home = self._get_cuda_home(host)
         configure_cmd = f"cd {src_dir} && ./configure --prefix={install_dir} --with-cuda={cuda_home} --without-fs-gpfs --without-gpfs > {log_dir}/build_openmpi_configure.log 2>&1"
@@ -534,7 +561,7 @@ class NCCLMultiNodeTest(BaseStep):
             return False
 
         src_dir = f"{toolkit_dir}/nccl-master"
-        self.execute_on_host(host, f"mkdir -p {nccl_dir} {log_dir}")
+        self._ensure_remote_dirs(host, nccl_dir, log_dir)
 
         # BUILDDIR直接指向toolkit_dir/nccl，编译产物直接到位
         cuda_home = self._get_cuda_home(host)
@@ -569,7 +596,7 @@ class NCCLMultiNodeTest(BaseStep):
             return False
 
         # 上传并解压到独立的 nccl-tests-mpi 目录
-        self.execute_on_host(host, f"mkdir -p {toolkit_dir}")
+        self._ensure_remote_dirs(host, toolkit_dir)
 
         remote_zip = f"{toolkit_dir}/{nccl_tests_pkg}"
         check_zip = f"test -f {remote_zip} && echo 'exists' || echo 'not_exists'"
@@ -599,7 +626,7 @@ class NCCLMultiNodeTest(BaseStep):
             self.logger.error(f"[{host}] 重命名 nccl-tests-master -> nccl-tests-mpi 失败")
             return False
 
-        self.execute_on_host(host, f"mkdir -p {log_dir}")
+        self._ensure_remote_dirs(host, log_dir)
 
         # 使用OpenMPI编译NCCL-tests
         openmpi_dir = f"{toolkit_dir}/openmpi"
@@ -685,7 +712,7 @@ class NCCLMultiNodeTest(BaseStep):
 
         # 确保目录存在
         first_host = hosts[0]
-        self.execute_on_host(first_host, f"mkdir -p {toolkit_dir}")
+        self._ensure_remote_dirs(first_host, toolkit_dir)
 
         # 创建标记文件
         marker = f"{toolkit_dir}/.nfs_check_{int(time.time())}"
@@ -803,19 +830,21 @@ class NCCLMultiNodeTest(BaseStep):
 
         result = self.execute_on_host(first_host, full_cmd, timeout=1800)
 
-        if result.get("success"):
-            # 读取结果摘要
-            summary_cmd = f"tail -20 {log_file}"
-            summary_result = self.execute_on_host(first_host, summary_cmd)
-            summary = summary_result.get("stdout", "")
+        # 读取结果摘要
+        summary_cmd = f"tail -20 {log_file}"
+        summary_result = self.execute_on_host(first_host, summary_cmd)
+        summary = summary_result.get("stdout", "")
+
+        # 程序正常结束且日志里有带宽结果才算完成；输出了报错却没有结果的不算
+        if result.get("success") and "Avg bus bandwidth" in summary:
             self.logger.info(f"[{label}] {test_item} 测试完成")
             return {"success": True, "summary": summary, "log_file": log_file}
-        else:
-            self.logger.error(f"[{label}] {test_item} 测试失败")
-            # 尝试读取错误信息
-            error_cmd = f"tail -30 {log_file} 2>/dev/null || echo 'no log'"
-            error_result = self.execute_on_host(first_host, error_cmd)
-            return {"success": False, "error_log": error_result.get("stdout", "")}
+        self.logger.error(f"[{label}] {test_item} 测试没有得到有效结果")
+        error_cmd = f"tail -30 {log_file} 2>/dev/null || echo 'no log'"
+        error_result = self.execute_on_host(first_host, error_cmd)
+        for line in error_result.get("stdout", "").splitlines()[-8:]:
+            self.logger.error(f"[{label}]   {line}")
+        return {"success": False, "error_log": error_result.get("stdout", "")}
 
     def execute(self, hosts: List[str]) -> StepResult:
         """执行NCCL多节点测试"""
@@ -847,6 +876,9 @@ class NCCLMultiNodeTest(BaseStep):
         results = {}
         result_dir = self._get_result_dir()
 
+        # 0. 前置检查：跨机 GPU 直通需要的内核模块
+        self._check_peermem(hosts)
+
         # 1. 编译
         compile_results = self._compile_all(hosts)
         compile_failed = [h for h, ok in compile_results.items() if not ok]
@@ -870,7 +902,7 @@ class NCCLMultiNodeTest(BaseStep):
 
         # 3. 创建结果目录
         for host in hosts:
-            self.execute_on_host(host, f"mkdir -p {result_dir}")
+            self._ensure_remote_dirs(host, result_dir)
 
         # 4. 获取每节点GPU数，取最小值确保所有节点都能参与
         gpu_counts = {}
@@ -887,7 +919,7 @@ class NCCLMultiNodeTest(BaseStep):
         self.logger.info(f"===== 开始全节点多GPU测试 (每节点{min_gpu}卡) =====")
 
         test_results = {}
-        for test_item in self.TEST_ITEMS:
+        for test_item in self._test_items():
             test_result = self._run_mpirun_test(
                 run_hosts=hosts,
                 gpus_per_node=min_gpu,
@@ -919,7 +951,7 @@ class NCCLMultiNodeTest(BaseStep):
                     pair_gpu = min(gpu_counts.get(hosts[i], 1), gpu_counts.get(hosts[j], 1))
                     self.logger.info(f"配对测试: {pair_key} (每节点{pair_gpu}卡)")
                     pair_test_results = {}
-                    for test_item in self.TEST_ITEMS:
+                    for test_item in self._test_items():
                         test_result = self._run_mpirun_test(
                             run_hosts=[hosts[i], hosts[j]],
                             gpus_per_node=pair_gpu,

@@ -125,7 +125,8 @@ class NetworkRDMATest(BaseStep):
             "test_report": test_report.to_dict(),
             "markdown_report": markdown_report,
             "network_type": network_type,
-            "device_type": self.detected_device_type
+            "device_type": self.detected_device_type,
+            "roce_report": {info["hostname"]: info.get("roce_report") for info in hosts_info}
         }
 
         if ping_report:
@@ -254,12 +255,14 @@ class NetworkRDMATest(BaseStep):
         hosts_info = []
 
         for host in hosts:
-            # 获取RDMA设备列表
-            devices = self.rdma_detector.get_all_devices(host)
+            # 只取速度最快的 RoCE 网卡：节点上混有低速 RoCE 网卡时，
+            # 统一按一个理论带宽判定会把低速卡误判为不达标
+            devices, roce_report = self.rdma_detector.select_roce_devices(host)
 
             if not devices:
                 self.logger.warning(f"主机 {host} 未找到RDMA设备")
                 continue
+            self.logger.info(f"[{host}] {RDMADetector.format_roce_summary(roce_report)}")
 
             # 获取节点信息
             node = self.config.get_node_by_hostname(host) or self.config.get_node_by_ip(host)
@@ -287,7 +290,8 @@ class NetworkRDMATest(BaseStep):
                 "hostname": host,
                 "ip": node.ip if node else host,
                 "devices": devices_to_test,
-                "all_devices": devices
+                "all_devices": devices,
+                "roce_report": roce_report
             })
 
         return hosts_info
@@ -501,10 +505,12 @@ class NetworkRDMATest(BaseStep):
         return html
 
     def post_check(self, hosts: List[str]) -> bool:
-        """验证测试结果"""
-        # 简单检查是否有异常设备
-        result = self.execute(hosts)
-        return result.status == StepStatus.SUCCESS
+        """无需后置检查
+
+        异常设备已经体现在 execute() 返回的 StepResult 状态里。这里不能再调 execute()，
+        否则整套 ib_write_bw 带宽测试会跑两遍
+        """
+        return True
 
     def get_test_report(self, result: StepResult, format: str = "markdown") -> str:
         """

@@ -1,20 +1,20 @@
 cuda:
   version: "13.0.0"
   toolkit_file: "cuda_13.0.0_580.65.06_linux.run"
-  # download_url: "https://developer.download.nvidia.com/compute/cuda/13.0.0/local_installers/cuda_13.0.0_580.65.06_linux.run"
+  # download_url: "https://developer.download.nvidia.com/compute/cuda/13.1.0/local_installers/cuda_13.1.0_590.44.01_linux.run"
   local_file: "packages/cuda_13.0.0_580.65.06_linux.run"
 
 
 nvidia_driver:
-  version: "580.95.05"
+  version: "590.48.01"
   # file: "NVIDIA-Linux-x86_64-580.95.05.run"
   # 驱动安装包必须是 .run 安装器；这里曾错填 fabricmanager 的 deb，
   # 导致 chmod +x 后当 shell 脚本执行报 `!<arch>` 语法错误
-  local_file: "packages/NVIDIA-Linux-x86_64-580.95.05.run"
+  local_file: "packages/NVIDIA-Linux-x86_64-590.48.01.run"
   # fabricmanager本地deb路径（相对项目根目录或绝对路径）。
   # 留空(null)则走在线下载；填了且文件存在则优先上传本地deb安装（避免在线下载失败）。
   # 注意: deb版本需与本机nvidia驱动版本匹配
-  fabricmanager_local_file: "packages/nvidia-fabricmanager_580.95.05-1_amd64.deb"
+  fabricmanager_local_file: "packages/nvidia-fabricmanager_590.48.01-2ubuntu1_amd64.deb"
 
 mlnx_ofed:
   version: "24.10-2.1.8.0"
@@ -49,31 +49,40 @@ test_packages:
   packages_dir: "packages"  # 相对于项目根目录，或绝对路径
 
   # 各测试工具包路径（相对于packages_dir，或绝对路径）
-  cublas_bench: "cublasMatmulBench"
+  cublas_bench: "cublasMatmulBench_cu12"           # 按 CUDA 12 编译的 CUBLAS 测试程序
+  cublas_bench_cuda13: "cublasMatmulBench_cu13"    # 按 CUDA 13 编译的同一个程序；步骤 40 按节点的 CUDA 版本选用
   gpu_burn: "gpu-burn-master.zip"
   nccl: "nccl-master.zip"           # NCCL源码包（编译NCCL库用），和上面的nccl是独立的，会检测toolkit_dir下有没有编译好的NCCL库，没有的话会编译
   nccl_tests: "nccl-tests-master.zip"  # NCCL-tests测试工具包
   openmpi: "openmpi-4.1.8.tar.gz"  # 多机NCCL测试需要
 
-  #/root/para/ /data/para /share/para
+  #/root/para/ /data/para /share/para /data/nfs/para 
+  #破壳 /pkjqr1/para/
+  #西湖5090 /data/nfs/para
+  #西湖h200 /ssd/para
+  #31 /data/ceph/volumes/para
+  work_dir: "/data/nfs/para"  # 测试工作目录，存放编译、工具、结果等
 
   # 支持相对路径（基于项目根目录 gpu-cluster-deploy/），或绝对路径
-  build_dir: "/data05/para/test_run/build"  # 本地编译目录
+  build_dir: "${work_dir}/test_run/build"  # 本地编译目录
 
   # 工具目录：存放编译好的工具（可放在NFS共享目录供所有节点使用）
   # 支持相对路径（基于项目根目录 gpu-cluster-deploy/），或绝对路径
-  toolkit_dir: "/data05/para/test_run/toolkit"  # 共享工具目录（可NFS）
+  toolkit_dir: "${work_dir}/test_run/toolkit"  # 共享工具目录（可NFS）
 
   # 结果目录：测试结果存放位置
   # 支持相对路径（基于项目根目录 gpu-cluster-deploy/），或绝对路径
-  result_dir: "/data05/para/test_run/result"  # 测试结果目录
+  result_dir: "${work_dir}/test_run/result"  # 测试结果目录
 
   # 日志目录：编译日志存放位置
   # 支持相对路径（基于项目根目录 gpu-cluster-deploy/），或绝对路径
-  log_dir: "/data05/para/test_run/logs"  # 编译日志目录
+  log_dir: "${work_dir}/test_run/logs"  # 编译日志目录
 
   # GPU Burn测试配置
-  gpuburn_duration: 10  # 测试时长(秒)
+  gpuburn_duration: 900  # 测试时长(秒)
+  # GPU Burn（step 44）要跑的档位：[tc] 只测 Tensor Core；[dp, sp, tc] 双精度、单精度、Tensor Core 三档都测
+  # 也可以不改这里，运行时加 --gpuburn-modes tc（或 --gpuburn-modes dp --gpuburn-modes sp --gpuburn-modes tc）
+  gpuburn_modes: [tc]
 
   # GPU Burn专属编译策略（仅step 44生效，覆盖上面的全局compile_strategy）：
   # - single_node: 仅第一个节点编译（toolkit_dir在NFS上时推荐，二进制全节点共享）

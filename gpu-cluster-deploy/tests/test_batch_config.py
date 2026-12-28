@@ -85,6 +85,11 @@ class TestStorageConfigDefault(unittest.TestCase):
         config = StorageConfig(format_disk=False)
         self.assertFalse(config.format_disk)
 
+    def test_to_dict_accepts_string_type(self):
+        """回归：从 YAML 加载的配置 type 是字符串，to_dict 不能崩"""
+        config = StorageConfig(type="raid10", devices=["/dev/a", "/dev/b"], filesystem="xfs")
+        self.assertEqual(config.to_dict()["type"], "raid10")
+
 
 class TestConfigLoaderBatchNodes(unittest.TestCase):
     """ConfigLoader批量节点测试"""
@@ -397,6 +402,139 @@ node_batch:
 
         # 显式指定format_disk为true
         self.assertTrue(cluster.nodes[0].storage.format_disk)
+
+    def test_format_disk_default_in_storage_template(self):
+        """回归：storage_template 不写 format_disk 时默认是 False
+
+        加载器曾对 storage_template 默认 True（nodes[].storage 默认 False），
+        批量配置里漏写这一项就等于同意清盘
+        """
+        config_content = """
+cluster:
+  name: test-cluster
+
+jumphost:
+  host: "192.168.1.1"
+  port: 22
+  auth:
+    type: "key"
+    username: "ubuntu"
+    private_key: "~/.ssh/id_rsa"
+
+node_batch:
+  enabled: true
+  hosts_content: |
+    10.0.1.1 node01
+  roles:
+    - gpu_node
+  storage_template:
+    type: "single"
+    device: "/dev/nvme0n1"
+    mount_point: "/ssd"
+"""
+        config_file = self.config_dir / "cluster.yaml"
+        config_file.write_text(config_content)
+        self._create_versions_config()
+
+        loader = ConfigLoader(str(self.config_dir))
+        cluster = loader.load_cluster_config()
+
+        self.assertFalse(cluster.nodes[0].storage.format_disk)
+
+
+class TestStorageValidation(unittest.TestCase):
+    """存储配置校验：没写盘 / 盘数不够 / 类型写错，要在加载配置时报错
+
+    回归点：StorageConfig.type 从 YAML 加载后是字符串，_validate() 曾只和 StorageType
+    枚举比较，恒不命中；而且校验只覆盖逐个写的 nodes[]，批量节点根本没查
+    """
+
+    HEAD = """
+cluster:
+  name: test-cluster
+
+jumphost:
+  host: "192.168.1.1"
+  auth:
+    type: "key"
+    username: "root"
+    private_key: "~/.ssh/id_rsa"
+"""
+    BATCH = """
+node_batch:
+  enabled: true
+  auth_template:
+    username: root
+  hosts_content: |
+    10.0.0.1 node01
+    10.0.0.2 node02
+    10.0.0.3 node03
+"""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.config_dir = Path(self.temp_dir) / "config"
+        self.config_dir.mkdir()
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.temp_dir)
+
+    def _validate(self, config_body: str) -> list:
+        """加载配置并返回校验错误列表（不连任何机器）"""
+        (self.config_dir / "cluster.yaml").write_text(self.HEAD + config_body)
+        loader = ConfigLoader(str(self.config_dir))
+        loader.load_cluster_config()
+        return loader.validate()
+
+    def _batch_storage(self, storage_yaml: str) -> str:
+        """3 台批量节点共用一份存储模板"""
+        return self.BATCH + "  storage_template:\n" + storage_yaml
+
+    def test_valid_storage_passes(self):
+        """合法配置不报错：单盘、raid1 两块、raid10 四块"""
+        self.assertEqual(self._validate(self._batch_storage(
+            '    type: "single"\n    device: "/dev/nvme0n1"\n')), [])
+        self.assertEqual(self._validate(self._batch_storage(
+            '    type: "raid1"\n    devices: ["/dev/a", "/dev/b"]\n')), [])
+        self.assertEqual(self._validate(self._batch_storage(
+            '    type: "raid10"\n    devices: ["/dev/a", "/dev/b", "/dev/c", "/dev/d"]\n')), [])
+
+    def test_single_without_device(self):
+        errors = self._validate(self._batch_storage('    type: "single"\n    mount_point: "/ssd"\n'))
+        self.assertEqual(len(errors), 1)   # 3 台节点共用模板，同一种错误只报一次
+        self.assertIn("节点 node01 的存储配置错误: single 模式需要指定 device 或 devices", errors[0])
+
+    def test_raid1_with_one_device(self):
+        errors = self._validate(self._batch_storage(
+            '    type: "raid1"\n    devices: ["/dev/a"]\n'))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("raid1 模式需要至少 2 个设备，当前只有 1 个", errors[0])
+
+    def test_raid10_with_three_devices(self):
+        errors = self._validate(self._batch_storage(
+            '    type: "raid10"\n    devices: ["/dev/a", "/dev/b", "/dev/c"]\n'))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("raid10 模式需要至少 4 个设备，当前只有 3 个", errors[0])
+
+    def test_unknown_type(self):
+        errors = self._validate(self._batch_storage(
+            '    type: "raid5"\n    devices: ["/dev/a", "/dev/b", "/dev/c"]\n'))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("未知的存储类型: raid5", errors[0])
+
+    def test_individual_nodes_are_validated_too(self):
+        """逐个写的 nodes[] 同样校验"""
+        errors = self._validate("""
+nodes:
+  - hostname: "node-01"
+    ip: "10.0.0.1"
+    username: "root"
+    storage:
+      type: "raid10"
+      devices: ["/dev/a", "/dev/b"]
+""")
+        self.assertEqual(errors, ["节点 node-01 的存储配置错误: raid10 模式需要至少 4 个设备，当前只有 2 个"])
 
 
 class TestJumphostNodeAuth(unittest.TestCase):

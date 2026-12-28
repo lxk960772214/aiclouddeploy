@@ -197,40 +197,33 @@ class DeviceConsistencyChecker:
         device_type: DeviceType,
         device_attr: str
     ) -> List[DeviceDifference]:
-        """检查设备序列的一致性"""
+        """检查各节点设备编号是否连续
+
+        只报"夹在两个现有编号之间的单格缺口"，如 mlx5_0,1,2,3,5,6,7 缺 4——固定命名
+        （step 26 的 rail 命名）下这是掉了一张卡。与主序列相隔较远的零散编号不算缺卡：
+        8 张 rail 卡 mlx5_0~7 之外另有一张单独编号的 mlx5_14 属于另一套编号。
+        相邻缺两张以上的情况由跨节点比对（MISSING）负责发现。
+        """
         differences = []
         pattern = self._get_pattern_for_device_type(device_type)
 
         for snapshot in snapshots:
             devices = getattr(snapshot, device_attr, [])
-            device_names = sorted([d.name for d in devices])
+            indices = sorted({
+                int(match.group(1))
+                for device in devices
+                if (match := pattern.match(device.name))
+            })
 
-            if not device_names:
-                continue
-
-            indices = []
-            for name in device_names:
-                match = pattern.match(name)
-                if match:
-                    try:
-                        indices.append(int(match.group(1)))
-                    except (ValueError, IndexError):
-                        pass
-
-            if indices:
-                indices.sort()
-                expected_indices = list(range(indices[0], indices[0] + len(indices)))
-                if indices != expected_indices:
-                    missing = set(expected_indices) - set(indices)
-                    if missing:
-                        diff = DeviceDifference(
-                            device_type=device_type,
-                            device_name=f"{device_type.value}_sequence",
-                            status=DeviceStatus.MISMATCH,
-                            affected_nodes=[snapshot.hostname],
-                            details=f"设备序列不连续，缺失索引: {sorted(missing)}"
-                        )
-                        differences.append(diff)
+            for low, high in zip(indices, indices[1:]):
+                if high - low == 2:
+                    differences.append(DeviceDifference(
+                        device_type=device_type,
+                        device_name=f"{device_type.value}_sequence",
+                        status=DeviceStatus.MISMATCH,
+                        affected_nodes=[snapshot.hostname],
+                        details=f"设备编号不连续，缺少索引 {low + 1}"
+                    ))
 
         return differences
 

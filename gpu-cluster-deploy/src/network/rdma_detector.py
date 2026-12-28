@@ -6,7 +6,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional, List, Dict, TYPE_CHECKING
+from typing import Optional, List, Dict, Tuple, Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from src.ssh_manager import SSHManager
@@ -323,6 +323,216 @@ class RDMADetector:
         except Exception as e:
             logger.error(f"[{host}] 获取RDMA设备列表失败: {e}")
             return []
+
+    # 一条命令读出全部 RDMA 设备全部端口的链路层/速率/状态（逐设备多次 SSH 太慢）。
+    # 速率取法与 aicloud-platform 的 net_facts 一致：ibstat 为主源（直接给数字，含 Active 态语义），
+    # 读不到再退回 sysfs 的 rate 文本。每行输出:
+    #   设备名|端口|link_layer|端口状态|速率|速率来源(ibstat/sysfs)
+    DEVICES_INFO_CMD = r'''
+ibmap=$(ibstat 2>/dev/null | awk '
+  function emit() { if (dev != "" && port != "") print dev "|" port "|" state "|" rate }
+  /^CA[[:space:]]/ { emit(); dev = $2; q = sprintf("%c", 39); gsub(q, "", dev); port = ""; state = ""; rate = ""; next }
+  /^[[:space:]]*Port [0-9]+:/ { emit(); port = $2; sub(/:$/, "", port); state = ""; rate = ""; next }
+  /^[[:space:]]*State:/ { sub(/^[[:space:]]*State:[[:space:]]*/, ""); state = $0; next }
+  /^[[:space:]]*Rate:/ { sub(/^[[:space:]]*Rate:[[:space:]]*/, ""); rate = $1; next }
+  END { emit() }')
+for d in /sys/class/infiniband/*; do
+  [ -d "$d" ] || continue
+  dev=$(basename "$d")
+  for p in "$d"/ports/*; do
+    [ -d "$p" ] || continue
+    rate=""; src=ibstat
+    line=$(printf '%s\n' "$ibmap" | awk -F'|' -v d="$dev" -v n="$(basename "$p")" '$1==d && $2==n {print; exit}')
+    [ -n "$line" ] && rate=$(printf '%s' "$line" | cut -d'|' -f4)
+    if [ -z "$rate" ]; then
+      rate=$(cat "$p/rate" 2>/dev/null | tr '\n' ';'); src=sysfs
+    fi
+    echo "$dev|$(basename "$p")|$(cat "$p/link_layer" 2>/dev/null)|$(cat "$p/state" 2>/dev/null)|$rate|$src"
+  done
+done
+'''
+
+    @staticmethod
+    def parse_rate_gbps(rate_text: str) -> Optional[float]:
+        """把速率解析成线速(Gbps)，解析不了返回 None
+
+        ibstat 给的是纯数字（"200"）。sysfs 的 rate 文本随内核格式而异:
+            "200 Gb/sec (4X HDR)"                         旧内核
+            "400 GbE (4X NDR)"                            新内核(RoCE)
+            "200 Gbps (4X HDR)"                           新内核(IB)
+            "Max: 400 GbE (4X NDR);Active: 200 GbE ..."   最新内核
+        有 Max 行时取 Max：那是网卡自身能力，不随链路 up/down 变化
+        """
+        if not rate_text:
+            return None
+        text = rate_text.strip()
+        if re.fullmatch(r"[\d.]+", text):
+            return float(text)
+        for pattern in (r"Max:\s*([\d.]+)\s*Gb", r"([\d.]+)\s*Gb"):
+            match = re.search(pattern, text)
+            if match:
+                try:
+                    return float(match.group(1))
+                except ValueError:
+                    return None
+        return None
+
+    def collect_devices_info(self, host: str) -> Dict[str, Tuple[str, str, str]]:
+        """
+        一次性读取主机上全部 RDMA 设备的 link_layer / 速率 / 端口状态
+
+        多端口设备只保留一个端口：速率最高的 RoCE 口（没有 RoCE 口则保留第一个口）
+
+        Args:
+            host: 主机名或IP
+
+        Returns:
+            {设备名: (link_layer, 速率文本, 端口状态)}，命令失败返回空字典
+        """
+        if not self.ssh_manager:
+            return {}
+
+        try:
+            result = self.ssh_manager.execute_on_host(host, self.DEVICES_INFO_CMD, timeout=30)
+            if not result.success:
+                return {}
+
+            per_device: Dict[str, Tuple[str, str, str]] = {}
+            for line in (result.stdout or "").splitlines():
+                parts = (line.strip().split("|") + [""] * 6)[:6]
+                dev, _port, link_layer, state, rate, _src = (p.strip() for p in parts)
+                if not dev:
+                    continue
+                rate = rate.rstrip(";").strip()
+                info = (link_layer, rate, state)
+                current = per_device.get(dev)
+                if current is None or self._port_rank(info) > self._port_rank(current):
+                    per_device[dev] = info
+            return per_device
+
+        except Exception as e:
+            logger.error(f"[{host}] 读取RDMA设备信息失败: {e}")
+            return {}
+
+    @classmethod
+    def _port_rank(cls, info: Tuple[str, str, str]) -> Tuple[bool, float]:
+        """端口排序依据：RoCE 口优先，其次速率高的优先"""
+        link_layer, rate, _state = info
+        return (link_layer.lower() == "ethernet", cls.parse_rate_gbps(rate) or 0.0)
+
+    def select_roce_devices(self, host: str) -> Tuple[List[str], Dict[str, Any]]:
+        """
+        选取主机上速度最快的 RoCE 网卡，并统计各类 RoCE 网卡的数量
+
+        节点上可能混有不同速率的 RoCE 网卡（如 8 张 400G 计算网卡 + 2 张 200G 存储网卡），
+        带宽测试只能按一个理论带宽判定，所以只测最快的那一类。
+
+        Args:
+            host: 主机名或IP
+
+        Returns:
+            (选中的设备名列表, 统计报告)。报告字段:
+                groups               按速率分组的 RoCE 网卡（速率降序）:
+                                     [{rate_gbps, rate, count, devices}]
+                selected / excluded  纳入测试 / 未纳入测试的设备
+                fastest_rate_gbps    选中的速率
+                dominant_rate_gbps / dominant_count   数量最多的一类及其数量
+                fallback             非 None 表示无法按 RoCE 速率筛选，退回全部设备:
+                                     no_roce=没有 RoCE 设备（如纯 IB 集群）
+                                     no_rate=速率都读不到
+        """
+        all_devices = self.get_all_devices(host)
+        report: Dict[str, Any] = {
+            "total_rdma": len(all_devices),
+            "groups": [],
+            "selected": [],
+            "excluded": [],
+            "fastest_rate_gbps": None,
+            "dominant_rate_gbps": None,
+            "dominant_count": 0,
+            "fallback": None,
+        }
+        if not all_devices:
+            return [], report
+
+        infos = self.collect_devices_info(host)
+        # 设备名 -> (线速Gbps, rate原始文本, 端口状态)；link_layer 为 Ethernet 即 RoCE
+        roce: Dict[str, Tuple[Optional[float], str, str]] = {}
+        for dev in all_devices:
+            link_layer, rate_text, state = infos.get(dev, ("", "", ""))
+            if link_layer.lower() == "ethernet":
+                roce[dev] = (self.parse_rate_gbps(rate_text), rate_text, state)
+
+        groups: Dict[Optional[float], List[str]] = {}
+        rate_text_of: Dict[Optional[float], str] = {}
+        for dev, (rate_gbps, rate_text, state) in roce.items():
+            groups.setdefault(rate_gbps, []).append(dev)
+            rate_text_of.setdefault(rate_gbps, rate_text)
+
+        known = [r for r in groups if r is not None]
+        if not roce:
+            # 没有 RoCE 设备（纯 IB 集群等）：保持原行为，所有设备都测
+            selected = list(all_devices)
+            report["fallback"] = "no_roce"
+        elif not known:
+            selected = [d for d in all_devices if d in roce]
+            report["fallback"] = "no_rate"
+        else:
+            fastest = max(known)
+            # 沿用 get_all_devices 的设备顺序，三轮配对靠同序号设备对应
+            selected = [d for d in all_devices if d in groups[fastest]]
+            report["fastest_rate_gbps"] = fastest
+
+        report["groups"] = [
+            {"rate_gbps": r, "rate": rate_text_of[r], "count": len(groups[r]),
+             "devices": list(groups[r])}
+            for r in sorted(groups, key=lambda r: (r is None, -(r or 0.0)))
+        ]
+        selected_set = set(selected)
+        report["selected"] = selected
+        report["excluded"] = [
+            {"device": d, "rate_gbps": rate, "rate": text, "state": state}
+            for d, (rate, text, state) in roce.items()
+            if d not in selected_set
+        ]
+        if groups:
+            # 数量最多的一类；数量相同时取速率高的
+            dominant = max(groups, key=lambda r: (len(groups[r]), r or 0.0))
+            report["dominant_rate_gbps"] = dominant
+            report["dominant_count"] = len(groups[dominant])
+        return selected, report
+
+    @staticmethod
+    def format_roce_summary(report: Dict[str, Any]) -> str:
+        """把 select_roce_devices 的统计报告压成一行日志"""
+        def label(group: Dict[str, Any]) -> str:
+            # 只留 "200 Gb/sec" / "400 GbE" 这一段，去掉括号里的编码说明
+            text = (group.get("rate") or "").split(";")[0]
+            text = re.sub(r"\s*\(.*?\)", "", text).strip()
+            if re.fullmatch(r"[\d.]+", text):
+                text += " Gbps"   # ibstat 给的是纯数字
+            return text or "未知速率"
+
+        groups = report.get("groups", [])
+        if not groups:
+            if report.get("fallback") == "no_roce":
+                return f"未发现 RoCE 设备（共 {report['total_rdma']} 个 RDMA 设备），全部纳入测试"
+            return "未发现 RDMA 设备"
+
+        parts = [f"{label(g)} × {g['count']}" for g in groups]
+        dominant_rate = report.get("dominant_rate_gbps")
+        dominant = next((g for g in groups if g.get("rate_gbps") == dominant_rate), groups[0])
+        msg = (f"RoCE 网卡统计: {', '.join(parts)}；"
+               f"数量最多的一类: {label(dominant)} × {report['dominant_count']}")
+
+        if report.get("fallback") == "no_rate":
+            msg += "；速率读取失败，全部纳入测试"
+        else:
+            msg += f"；本次只测最快的 {label(groups[0])} 共 {len(report['selected'])} 块"
+            excluded = [e["device"] for e in report.get("excluded", [])]
+            if excluded:
+                msg += f"（未纳入: {', '.join(excluded)}）"
+        return msg
 
     def detect_all_devices(self, host: str) -> List[RDMADeviceInfo]:
         """

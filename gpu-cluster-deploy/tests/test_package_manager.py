@@ -183,10 +183,31 @@ class TestPackageDownloader(unittest.TestCase):
         result = self.downloader.verify_checksum(test_file, None, "sha256")
         self.assertTrue(result)  # 无校验和时应返回 True
 
-    @patch('subprocess.run')
-    def test_download_with_wget_success(self, mock_run):
-        """测试 wget 下载成功"""
-        mock_run.return_value = MagicMock(returncode=0)
+    @staticmethod
+    def fake_popen(returncode=0, running_polls=0, content="downloaded content"):
+        """
+        造一个替换 subprocess.Popen 的假下载进程（不出网）
+
+        启动时把 content 写进命令里 -o/-O 指定的输出文件；
+        poll() 前 running_polls 次返回 None（表示还在下载），之后一直返回 returncode。
+        创建过的进程对象记在 popen.processes 里，供测试断言 terminate/wait 的调用
+        """
+        def popen(cmd, **kwargs):
+            flag = "-o" if "-o" in cmd else "-O"
+            Path(cmd[cmd.index(flag) + 1]).write_text(content)
+            process = MagicMock()
+            polls = [None] * running_polls + [returncode]
+            process.poll.side_effect = lambda: polls.pop(0) if len(polls) > 1 else polls[0]
+            process.communicate.return_value = ("", "")
+            popen.processes.append(process)
+            return process
+        popen.processes = []
+        return popen
+
+    @patch('subprocess.Popen')
+    def test_download_with_wget_success(self, mock_popen):
+        """测试 wget 下载成功：临时文件落盘后被重命名为目标文件"""
+        mock_popen.side_effect = self.fake_popen()
 
         dest = Path(self.temp_dir) / "downloaded.txt"
         result = self.downloader.download_with_wget(
@@ -195,12 +216,14 @@ class TestPackageDownloader(unittest.TestCase):
         )
 
         self.assertTrue(result)
-        mock_run.assert_called_once()
+        self.assertEqual(dest.read_text(), "downloaded content")
+        mock_popen.assert_called_once()
+        self.assertEqual(mock_popen.call_args[0][0][0], "wget")
 
-    @patch('subprocess.run')
-    def test_download_with_curl_success(self, mock_run):
-        """测试 curl 下载成功"""
-        mock_run.return_value = MagicMock(returncode=0)
+    @patch('subprocess.Popen')
+    def test_download_with_curl_success(self, mock_popen):
+        """测试 curl 下载成功：临时文件落盘后被重命名为目标文件"""
+        mock_popen.side_effect = self.fake_popen()
 
         dest = Path(self.temp_dir) / "downloaded.txt"
         result = self.downloader.download_with_curl(
@@ -209,7 +232,45 @@ class TestPackageDownloader(unittest.TestCase):
         )
 
         self.assertTrue(result)
-        mock_run.assert_called_once()
+        self.assertEqual(dest.read_text(), "downloaded content")
+        mock_popen.assert_called_once()
+        self.assertEqual(mock_popen.call_args[0][0][0], "curl")
+
+    @patch('subprocess.Popen')
+    def test_download_with_curl_failure(self, mock_popen):
+        """测试 curl 非 0 退出：返回 False，不留目标文件和临时文件"""
+        mock_popen.side_effect = self.fake_popen(returncode=22)
+
+        dest = Path(self.temp_dir) / "downloaded.txt"
+        result = self.downloader.download_with_curl(
+            "https://example.com/file.txt",
+            dest
+        )
+
+        self.assertFalse(result)
+        self.assertFalse(dest.exists())
+        self.assertFalse(Path(str(dest) + self.downloader.TEMP_SUFFIX).exists())
+
+    @patch('time.sleep')
+    @patch('subprocess.Popen')
+    def test_download_stall_timeout(self, mock_popen, mock_sleep):
+        """测试下载停滞：文件不再增长超过 stall_timeout 就终止，返回 False"""
+        fake = self.fake_popen(running_polls=2)
+        mock_popen.side_effect = fake
+
+        dest = Path(self.temp_dir) / "downloaded.txt"
+        result = self.downloader.download_with_curl(
+            "https://example.com/file.txt",
+            dest,
+            stall_timeout=0
+        )
+
+        self.assertFalse(result)
+        self.assertFalse(dest.exists())
+        # 进程被终止并回收，临时文件已清理
+        fake.processes[0].terminate.assert_called_once()
+        fake.processes[0].wait.assert_called_once()
+        self.assertFalse(Path(str(dest) + self.downloader.TEMP_SUFFIX).exists())
 
 
 class TestPackageManager(unittest.TestCase):

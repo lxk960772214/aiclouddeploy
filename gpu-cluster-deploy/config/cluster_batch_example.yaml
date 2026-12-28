@@ -5,6 +5,8 @@
 cluster:
   name: "gpu-cluster-batch-001"
   description: "支持批量节点配置的GPU集群示例"
+  # deploy_user: "root"   # 可选：步骤以哪个用户登录节点执行，不写 = 登录用户。
+                          # 设成别的用户时，该用户必须已能免密登录节点（由 step 0d 配置）
 
 # 跳转服务器配置增强
 jumphost:
@@ -54,12 +56,8 @@ node_batch:
     - gpu_node
 
   # 存储配置模板（应用到所有批量节点）
-  storage_template:
-    type: "single"
-    device: "/dev/nvme0n1"   # 批量节点的默认设备
-    mount_point: "/ssd"
-    filesystem: "ext4"
-    format_disk: true        # 是否格式化磁盘（默认false，设为true会格式化）
+  # 单盘写法：type: "single" + device: "/dev/nvme0n1"
+  # RAID 写法：type: raid1 | raid10 + devices 列表（如下）
   storage_template:
     type: raid10
     devices:
@@ -69,13 +67,14 @@ node_batch:
       - /dev/nvme3n1
     mount_point: /ssd
     filesystem: xfs
-    format_disk: true
+    format_disk: false       # 默认 false；改成 true 会格式化上面这些盘
 
 
   # 认证配置模板（可选）
   auth_template:
     type: "key"
-    username: "ubuntu"
+    username: "ubuntu"            # 登录用户
+    # 登录节点用的私钥：跳板机上的路径（~ 指跳板机登录用户的家目录）；不填 = 自动探测跳板机上的私钥
     private_key: "~/.ssh/id_rsa"
 
 # 个别节点覆盖配置（新功能）
@@ -104,6 +103,7 @@ nodes:
     roles:
       - nfs_server
       - time_server
+      - cpu_node
     storage:
       type: "raid10"         # single | raid1 | raid10
       devices:
@@ -128,93 +128,73 @@ nodes:
       format_disk: false     # 不格式化（已有数据）
 
 
+  - hostname: "g0599"
+    ip: "10.254.46.181"
+    username: "root"
+    # password: "ubuntu@2026"
+    private_key: "~/.ssh/id_rsa"  # 或使用密钥
+    roles:
+      - gpu_node          # 只运行测试，不参与编译
+      - test_compile           # 添加额外角色
+    storage:
+      type: "single"           # single | raid1 | raid10
+      devices:
+        - "/dev/nvme0n1"
+      mount_point: "/data"
+      filesystem: "ext4"       # ext4 | xfs
+      format_disk: false       # ⚠️ 高危：是否格式化磁盘（默认false）
 
 
+# 节点联网代理，不配 = 节点直连
+# node_proxy:
+#   address: "http://<代理IP>:<端口>"        # 直接填长期有效的代理（常用形态）
+#   no_proxy: "localhost,127.0.0.1,10.100.0.0/16,.svc,.cluster.local"
 
-
-# nodes:
-  # - hostname: "wqd10nbh06c6"
-  #   ip: "10.243.128.6"
-  #   username: "root"
-  #   # password: "To.syhmARxhyIEiL"
-  #   private_key: "~/.ssh/id_rsa"  # 或使用密钥
-  #   roles:
-  #     - nfs_server
-  #     - cpu_node
-
-  # - hostname: "g0599"
-  #   ip: "10.254.46.181"
-  #   username: "root"
-  #   # password: "ubuntu@2026"
-  #   private_key: "~/.ssh/id_rsa"  # 或使用密钥
-  #   roles:
-  #     - gpu_node          # 只运行测试，不参与编译
-  #     - test_compile           # 添加额外角色
-  #   storage:
-  #     type: "single"           # single | raid1 | raid10
-  #     devices:
-  #       - "/dev/nvme0n1"
-  #     mount_point: "/data"
-  #     filesystem: "ext4"       # ext4 | xfs
-  #     format_disk: false       # ⚠️ 高危：是否格式化磁盘（默认false）
-
-  # - hostname: "g0787"
-  #   ip: "10.254.43.3"
-  #   username: "root"
-  #   # password: "ubuntu@2026"
-  #   private_key: "~/.ssh/id_rsa"  # 或使用密钥
-  #   roles:
-  #     - nfs_server
-
-  # - hostname: "m2cl1207"
-  #   ip: "10.254.46.183"
-  #   username: "root"
-  #   private_key: "~/.ssh/id_rsa"  # 或使用密钥
-  #   roles:
-  #     - cpu_node        
-
-  # - hostname: "g0583"
-  #   ip: "10.254.46.182"
-  #   username: "root"
-  #   private_key: "~/.ssh/id_rsa"  # 或使用密钥
-  #   roles:
-  #     - gpu_node 
-
-
-
-# 网络配置增强
+# 网络配置（整段可选）
+# 这里写的都是节点上的网卡名 / 设备名，不是控制机的。
 network:
-  # IB/RoCE网卡命名规则
-  nics:
-    compute_400g:
-      pattern: "mlx5_[0-7]"
-      count: 8
-      net_prefix: "ib"       # 对应网络设备名 ib0-ib7
-    storage_200g:
-      pattern: "mlx5_[8-9]"
-      count: 2
-      net_prefix: "ib"       # 对应网络设备名 ib8-ib9
+  # ---- RDMA 带宽测试（--step 0c）的判定参数 ----
+  # 不配这一段时的默认行为：测节点上速度最快的 RoCE 网卡，理论带宽按 400 Gbps、
+  # 低于 90% 判为不达标。网卡不是 400G 时必须显式配置 theoretical_bandwidth_gbps，
+  # 否则会被整批误判为不达标。
+  # main.py 的 --step 0c 固定测 compute 网络。
+  compute:
+    description: "计算网络：8 张 400G RoCE"
+    # 单张网卡的线速(Gbps)，按实际网卡填写，如 200、400。
+    # 注意：写了 compute 段却不填这一项，加载器默认是 100
+    theoretical_bandwidth_gbps: 400
+    # 只测这些设备；留空 [] 则自动选节点上速度最快的 RoCE 网卡
+    rdma_devices: []
 
-  # 新增：设备序列一致性检查配置
+  # 速率不同的网络分开配（本例存储网是 2 张 200G）
+  storage:
+    description: "存储网络：2 张 200G RoCE"
+    theoretical_bandwidth_gbps: 200
+    rdma_devices: []
+    # 写了 interfaces，step 34 的 NFS 就改用存储网 IP（按网卡名到各节点查 IP）；不写则用管理网
+    # interfaces: ["ens22np0"]
+
+  # ib_write_bw 测试参数（可选，不配则用下面的默认值）
+  ib_write_bw:
+    duration: 10                # 每对设备的测试时长(秒)
+    size: 65536                 # 测试消息大小(字节)
+    port_base: 18500            # 起始端口，并发测试时逐对递增
+    min_bandwidth_percent: 90   # 实测带宽低于理论带宽的这个百分比判为不达标
+
+  # step 00 设备一致性检查的配置（可选，不配则全部检查、容忍级别 strict）
+  # 只认下面这些字段：enabled / check_items / check_rdma / check_ethernet / check_gpu /
+  # check_nvme / tolerance_level，写别的会在加载配置时报错。
+  # tolerance_level: strict=有任何差异都失败
+  #                 moderate=有设备缺失或编号异常就失败，仅"个别节点多出设备"不失败
+  #                 lenient=从不因设备差异失败，只在日志里告警
+  # 各节点 GPU 数量不一致一律判失败，不受容忍级别影响
   device_consistency_check:
     enabled: true
-    check_items:
+    check_items:            # 写了 check_items 就由它决定查哪几类：network_adapters / gpu_cards / nvme_disks
       - network_adapters
       - gpu_cards
       - nvme_disks
-    tolerance_level: "strict"  # strict | moderate | lenient
-
-  # 新增：网络绑定配置
-  bonding:
-    mode4:
-      nics: ["eth0", "eth1"]
-      mode: "802.3ad"
-      mtu: 9000
-      lacp_rate: "fast"
-    mode1:
-      nics: ["eth2", "eth3"]
-      mode: "active-backup"
-      primary: "eth2"
+    tolerance_level: "strict"
 
 # NFS配置（可选）
 nfs:

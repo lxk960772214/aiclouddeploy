@@ -44,9 +44,9 @@ class CheckItem:
     def to_dict(self) -> Dict:
         return {
             "name": self.name,
-            "category": str(self.category),
+            "category": self.category.value if isinstance(self.category, CheckCategory) else str(self.category),
             "description": self.description,
-            "status": str(self.status),
+            "status": self.status.value if isinstance(self.status, CheckStatus) else str(self.status),
             "message": self.message,
             "details": self.details
         }
@@ -66,7 +66,8 @@ class HostVerificationResult:
             "hostname": self.hostname,
             "ip": self.ip,
             "checks": [c.to_dict() for c in self.checks],
-            "overall_status": str(self.overall_status),
+            "overall_status": self.overall_status.value if isinstance(self.overall_status, CheckStatus)
+            else str(self.overall_status),
             "completion_percent": round(self.completion_percent, 2)
         }
 
@@ -385,7 +386,8 @@ class DeploymentVerifier:
                     report.incomplete_items.append({
                         "hostname": host.hostname,
                         "check_name": check.name,
-                        "category": str(check.category),
+                        "category": check.category.value if isinstance(check.category, CheckCategory)
+                        else str(check.category),
                         "message": check.message
                     })
 

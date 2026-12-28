@@ -5,6 +5,7 @@
 import subprocess
 import time
 import re
+import threading
 from typing import Dict, List, Optional, Tuple, Any, Callable
 import os
 from dataclasses import dataclass, field
@@ -439,6 +440,60 @@ class BatchExecutor:
         else:
             self.pdsh_executor = None
 
+        # 运行级批量执行统计（运行结束时汇总输出，免去人工聚合日志）
+        # 注意：统计挂在实例上，跨步骤累计依赖"整个 run 共用同一个 BatchExecutor"——
+        # 经典模式（main.py）满足此前提；自建实例的调用方（deployment/step_adapter）的批次不计入
+        self._stats_lock = threading.Lock()
+        self._run_stats: Dict[str, int] = {"commands": 0, "total": 0, "success": 0, "failed": 0}
+        self._step_stats: Dict[str, Dict[str, int]] = {}
+        self._failed_batches: List[Dict[str, Any]] = []
+        # 当前正在执行的步骤（由 BaseStep.execute_batch 设置，用于按步骤归属统计）
+        self.current_step: Optional[str] = None
+
+    def record_step_context(self, step_id: str) -> None:
+        """标记当前正在执行的步骤，使后续批量执行计入该步骤"""
+        self.current_step = step_id
+
+    def reset_run_stats(self) -> None:
+        """清零运行级统计（同进程多次部署复用同一实例时使用）"""
+        with self._stats_lock:
+            self._run_stats = {"commands": 0, "total": 0, "success": 0, "failed": 0}
+            self._step_stats = {}
+            self._failed_batches = []
+
+    def get_run_stats(self) -> Dict[str, Any]:
+        """获取本次运行的批量执行统计快照"""
+        with self._stats_lock:
+            return {
+                **self._run_stats,
+                "step_stats": {sid: dict(s) for sid, s in self._step_stats.items()},
+                "failed_batches": [dict(fb) for fb in self._failed_batches],
+            }
+
+    def _record_batch(self, command: str, summary: "ExecutionSummary") -> None:
+        """累计运行级批量执行统计（execute 的所有路径统一经过这里）"""
+        step = self.current_step or "?"
+        with self._stats_lock:
+            self._run_stats["commands"] += 1
+            self._run_stats["total"] += summary.total_hosts
+            self._run_stats["success"] += summary.successful
+            self._run_stats["failed"] += summary.failed
+
+            s = self._step_stats.setdefault(
+                step, {"commands": 0, "total": 0, "success": 0, "failed": 0})
+            s["commands"] += 1
+            s["total"] += summary.total_hosts
+            s["success"] += summary.successful
+            s["failed"] += summary.failed
+
+            # 失败批次留样，运行结束汇总时直接展示（封顶20条，防日志爆炸）
+            if summary.failed > 0 and len(self._failed_batches) < 20:
+                self._failed_batches.append({
+                    "step": step,
+                    "failed_hosts": summary.get_failed_hosts(),
+                    "command": command[:160],
+                })
+
     def enable_pdsh(self, ssh_user: str = "ubuntu"):
         """
         启用pdsh模式（在SSH免密配置完成后调用）
@@ -476,8 +531,8 @@ class BatchExecutor:
     def _get_node_auth(self, host: str) -> Tuple[str, Optional[str], Optional[str]]:
         """获取节点认证信息
 
-        注意：当存在跳转服务器时，private_key 应返回 None，
-        让 SSHManager 使用自动探测到的跳转服务器私钥来认证内部节点。
+        private_key 原样返回配置里的值：PROXY 模式下它是跳转服务器上的路径，
+        由 SSHManager 在连接时取回本地副本（取不到会回退到自动探测的跳转服务器私钥）。
 
         Returns:
             (username, password, private_key) 元组
@@ -485,9 +540,6 @@ class BatchExecutor:
         username = 'ubuntu'
         password = None
         private_key = None
-
-        # 判断是否存在跳转服务器
-        has_jumphost = self.config and self.config.jumphost
 
         if self.config:
             for node in self.config.nodes:
@@ -497,18 +549,14 @@ class BatchExecutor:
                     if hasattr(node, 'password') and node.password:
                         password = node.password
                     if hasattr(node, 'private_key') and node.private_key:
-                        # 有跳转服务器时不使用本地密钥路径，由 SSHManager 自动处理
-                        if not has_jumphost:
-                            private_key = node.private_key
+                        private_key = node.private_key
                     break
 
             # 如果节点没有单独配置，尝试从jumphost.node_auth获取
             if password is None and private_key is None and self.config.jumphost and self.config.jumphost.node_auth:
                 username = self.config.jumphost.node_auth.username or username
                 password = self.config.jumphost.node_auth.password
-                # 有跳转服务器时不使用 node_auth 的本地密钥路径
-                if not has_jumphost:
-                    private_key = self.config.jumphost.node_auth.private_key
+                private_key = self.config.jumphost.node_auth.private_key
 
         return username, password, private_key
 
@@ -518,11 +566,14 @@ class BatchExecutor:
                 sudo_password: Optional[str] = None) -> ExecutionSummary:
         """执行批量命令"""
         if self.use_pdsh and self.pdsh_executor:
-            return self.pdsh_executor.execute(hosts, command, timeout, sudo, sudo_password)
+            summary = self.pdsh_executor.execute(hosts, command, timeout, sudo, sudo_password)
         elif self.ssh_manager:
-            return self._execute_via_ssh(hosts, command, timeout, sudo, sudo_password)
+            summary = self._execute_via_ssh(hosts, command, timeout, sudo, sudo_password)
         else:
             raise ValueError("需要配置ssh_manager或启用pdsh")
+
+        self._record_batch(command, summary)
+        return summary
 
     def _execute_via_ssh(self, hosts: List[str], command: str,
                          timeout: Optional[int] = None,

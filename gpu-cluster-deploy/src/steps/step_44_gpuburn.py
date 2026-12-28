@@ -7,6 +7,7 @@
 import os
 from typing import List, Optional, Dict, Any
 from src.steps.base import BaseStep, StepResult, StepStatus
+from src.utils import bench_parsers as bench
 
 
 class GPUBurnTest(BaseStep):
@@ -69,6 +70,7 @@ class GPUBurnTest(BaseStep):
         """获取GPU计算能力"""
         cap_cmd = "nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1"
         result = self.execute_on_host(host, cap_cmd)
+        self._assert_connected(host, result)
         if result.get("success"):
             cap_str = result.get("stdout", "").strip().replace(".", "")
             return int(cap_str) if cap_str.isdigit() else None
@@ -78,6 +80,7 @@ class GPUBurnTest(BaseStep):
         """获取GPU数量"""
         count_cmd = "nvidia-smi --query-gpu=count --format=csv,noheader | head -1"
         result = self.execute_on_host(host, count_cmd)
+        self._assert_connected(host, result)
         if result.get("success"):
             return int(result.get("stdout", "0").strip())
         return 0
@@ -98,7 +101,7 @@ class GPUBurnTest(BaseStep):
         log_dir = self._get_log_dir()
 
         # 创建目录
-        self.execute_on_host(host, f"mkdir -p {toolkit_dir} {log_dir}")
+        self._ensure_remote_dirs(host, toolkit_dir, log_dir)
 
         # 获取本地包路径（已在配置加载时解析为绝对路径）
         local_pkg = self._get_package_path("gpu_burn", "gpu-burn-master.zip")
@@ -210,26 +213,60 @@ class GPUBurnTest(BaseStep):
                 return {"success": False, "error": "GPU Burn编译失败"}
 
         # 3. 运行测试
-        self.execute_on_host(host, f"mkdir -p {result_dir}")
+        self._ensure_remote_dirs(host, result_dir)
 
         hostname_cmd = "hostname"
         hostname_result = self.execute_on_host(host, hostname_cmd)
         hostname = hostname_result.get("stdout", host).strip()
 
-        self.logger.info(f"[{host}] 运行GPU Burn Tensor Core压测 (时长: {duration}秒)...")
-        test_cmd = f"cd {toolkit_dir}/gpu-burn-master && ./gpu_burn -tc {duration} > {result_dir}/gpuburn_{hostname}.log 2>&1"
-        test_result = self.execute_on_host(host, test_cmd, timeout=duration + 300)
+        # 3. 逐档运行：双精度（-d）、单精度（不带参数）、Tensor Core（-tc）
+        warn_c = float(self._test_setting("gpuburn_temp_warn_c", 88))
+        max_c = float(self._test_setting("gpuburn_temp_max_c", 90))
+        mode_results, failed = {}, []
+        for mode, flag in self._test_modes():
+            self.logger.info(f"[{host}] 运行 GPU Burn（{mode} 档，时长 {duration} 秒）...")
+            log_file = f"{result_dir}/gpuburn_{mode}_{hostname}.log"
+            test_cmd = f"cd {toolkit_dir}/gpu-burn-master && ./gpu_burn {flag} {duration} > {log_file} 2>&1"
+            test_result = self.execute_on_host(host, test_cmd, timeout=duration + 300)
+            self._assert_connected(host, test_result)
+            # gpu_burn 会留下占用显存的子进程，一档跑完必须清掉再跑下一档。
+            # 按进程名精确匹配（-x），不用 -f：-f 会连执行这条命令的 shell 一起匹配上
+            self.execute_on_host(host, "pkill -9 -x gpu_burn 2>/dev/null || true")
 
-        if test_result.get("success"):
-            # 读取结果摘要
-            read_cmd = f"tail -20 {result_dir}/gpuburn_{hostname}.log"
-            summary_result = self.execute_on_host(host, read_cmd)
-            summary = summary_result.get("stdout", "")
-            self.logger.info(f"[{host}] GPU Burn测试完成")
-            return {"success": True, "duration": duration, "summary": summary}
-        else:
-            self.logger.error(f"[{host}] GPU Burn测试失败")
-            return {"success": False, "error": "GPU Burn测试失败"}
+            parsed = bench.parse_gpuburn_log(self._read_remote_file(host, log_file))
+            verdict, notes = bench.gpuburn_verdict(parsed, warn_c, max_c)
+            tested = parsed["tested"]
+            self.logger.info(
+                f"[{host}] {mode} 档: {len(tested) - len(parsed['bad'])}/{len(tested)} 张卡正常，"
+                f"最高温度 {parsed['max_temp']} C，"
+                + "，".join(f"GPU {card} {value:.0f} GFLOPS" for card, value in sorted(parsed["gflops"].items())))
+            report = self.logger.error if verdict == bench.FAIL else (self.logger.warning if verdict == bench.WARN else self.logger.info)
+            report(f"[{host}] {mode} 档结论: {verdict}" + ("" if not notes else " — " + "；".join(notes)))
+            if not test_result.get("success"):
+                self.logger.error(f"[{host}] {mode} 档程序没有正常结束（退出码 {test_result.get('exit_code')}）")
+            mode_results[mode] = {"success": verdict != bench.FAIL and bool(test_result.get("success")),
+                                  "verdict": verdict, "notes": notes, "gflops": parsed["gflops"],
+                                  "max_temp": parsed["max_temp"], "log_file": log_file}
+            if not mode_results[mode]["success"]:
+                failed.append(mode)
+
+        return {"success": not failed, "duration": duration, "modes": mode_results,
+                "error": f"未通过的档位: {', '.join(failed)}" if failed else None}
+
+    def _test_setting(self, key: str, default):
+        config = getattr(self.versions, "test_packages", None) if getattr(self, "versions", None) else None
+        value = getattr(config, key, None)
+        return default if value is None else value
+
+    def _test_modes(self):
+        """要跑的档位：默认只跑 Tensor Core（tc）一档；配置 gpuburn_modes 或命令行
+        --gpuburn-modes 可以改成 dp（双精度）/ sp（单精度）/ tc 的任意组合"""
+        flags = {"dp": "-d", "sp": "", "tc": "-tc"}
+        modes = self._test_setting("gpuburn_modes", None) or ["tc"]
+        unknown = [mode for mode in modes if mode not in flags]
+        if unknown:
+            raise ValueError(f"test_packages.gpuburn_modes 里有不认识的档位 {unknown}（可选 dp / sp / tc）")
+        return [(mode, flags[mode]) for mode in modes]
 
     def execute(self, hosts: List[str]) -> StepResult:
         """执行GPU Burn测试"""

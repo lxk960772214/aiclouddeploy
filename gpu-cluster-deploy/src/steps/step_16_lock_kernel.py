@@ -16,6 +16,22 @@ class LockKernel(BaseStep):
     supports_batch = True
     can_skip = True  # 允许跳过
 
+    @staticmethod
+    def _keep_flag(kernel_config, flag: str, default: bool) -> bool:
+        """读取 kernel.keep.<flag>
+
+        KernelConfig.keep 在 config_loader 里是 dict，必须用 .get 读；
+        getattr(keep, 'lock_version') 属性访问对 dict 永远返回默认值，
+        会让 lock_version=true 的配置被静默当成 false（锁定从未执行）。
+        """
+        keep_dict = getattr(kernel_config, 'keep', None)
+        if not keep_dict:
+            return default
+        if isinstance(keep_dict, dict):
+            return bool(keep_dict.get(flag, default))
+        # 兼容未来 keep 改为 dataclass 的情况
+        return bool(getattr(keep_dict, flag, default))
+
     def execute(self, hosts: List[str]) -> StepResult:
         """执行内核版本固定"""
         # 检查内核配置
@@ -33,8 +49,7 @@ class LockKernel(BaseStep):
 
         if mode == "keep":
             # mode=keep 时，检查 keep.lock_version 是否为 True
-            keep_config = getattr(kernel_config, 'keep', None)
-            lock_version = getattr(keep_config, 'lock_version', False) if keep_config else False
+            lock_version = self._keep_flag(kernel_config, 'lock_version', False)
 
             if not lock_version:
                 return StepResult(
@@ -48,10 +63,7 @@ class LockKernel(BaseStep):
             self.logger.info("内核模式为keep + lock_version=true，执行内核版本锁定")
 
         # 检查是否需要 update-grub
-        should_update_grub = True
-        if mode == "keep":
-            keep_config = getattr(kernel_config, 'keep', None)
-            should_update_grub = getattr(keep_config, 'update_grub', True) if keep_config else True
+        should_update_grub = self._keep_flag(kernel_config, 'update_grub', True) if mode == "keep" else True
 
         # 使用POSIX兼容语法，修复[[ ]]在sh中不可用的问题
         # 直接修改GRUB_DEFAULT行，不依赖行号
@@ -126,8 +138,7 @@ fi
 
         if mode == "keep":
             # mode=keep 时，检查 keep.lock_version
-            keep_config = getattr(kernel_config, 'keep', None)
-            lock_version = getattr(keep_config, 'lock_version', False) if keep_config else False
+            lock_version = self._keep_flag(kernel_config, 'lock_version', False)
 
             if not lock_version:
                 return True, "内核模式为keep且lock_version为false，无需固定"
@@ -144,15 +155,17 @@ fi
 
             # 检查是否包含内核版本锁定
             if "Advanced options" in grub_default:
-                # 进一步检查是否锁定到具体内核版本
+                # 进一步检查是否锁定到当前正在运行的内核
                 check_kernel_cmd = "uname -r"
                 kernel_result = self.execute_on_host(host, check_kernel_cmd)
                 current_kernel_version = kernel_result.get("stdout", "").strip()
 
                 if current_kernel_version and current_kernel_version in grub_default:
                     return True, f"内核已锁定到版本: {current_kernel_version}"
-                else:
-                    return True, "内核锁定配置已设置"
+                # 锁定目标与运行内核不一致（如锁定后内核升级过）：
+                # 重启会切换到锁定的旧内核，而 GPU 驱动模块是按运行内核编译的，
+                # 必须视为"未配置"，重跑时重新锁定到当前运行内核
+                return False, f"GRUB锁定内核与运行内核不一致: 运行={current_kernel_version}, 锁定={grub_default}"
 
         return False, "内核版本未固定"
 
@@ -166,8 +179,7 @@ fi
         mode = getattr(kernel_config, 'mode', 'keep')
 
         if mode == "keep":
-            keep_config = getattr(kernel_config, 'keep', None)
-            lock_version = getattr(keep_config, 'lock_version', False) if keep_config else False
+            lock_version = self._keep_flag(kernel_config, 'lock_version', False)
             if not lock_version:
                 return True
 

@@ -17,17 +17,18 @@ from src.models.cluster import (
     NodeConfig,
     NFSConfig,
     TimeSyncConfig,
+    NodeProxyConfig,
     NetworkConfig,
     NetworkTypeConfig,
     IBWriteBWConfig,
     NodeBatchConfig,
     ClusterConfig,
     DeploymentConfig,
-    NICConfig,
-    NICMappingConfig,
-    NICRenameConfig,
     SSHKeyConfig,
 )
+from src.models.device_check import DeviceCheckConfig
+from src.utils.kdump_spec import normalize_crashkernel
+from src.report.customer import AUDIENCES as REPORT_AUDIENCES
 
 
 @dataclass
@@ -119,11 +120,20 @@ class NCCLConfig:
 class TestPackagesConfig:
     """性能测试软件包配置"""
     packages_dir: str = "packages"  # 工具包目录
-    cublas_bench: Optional[str] = None  # CUBLAS测试工具
+    cublas_bench: Optional[str] = None  # 按 CUDA 12 编译的 CUBLAS 测试程序（cublasMatmulBench_cu12）
+    # 按 CUDA 13 编译的同一个程序（cublasMatmulBench_cu13）；步骤 40 按节点上的 CUDA 版本选用
+    cublas_bench_cuda13: Optional[str] = None
+    # 正式计时前每个精度先预热多少次。新旧两个程序不同：新的（-W 参数）默认会预热 100 次，FP64 一次要半秒左右
+    cublas_warmup: int = 20
+    # cublasMatmulBench 是按 CUDA 12 编译的；节点上只装了 CUDA 13 时缺 libcublasLt.so.12 等库，
+    # 用这个压缩包里的 CUDA 12 运行库补上（放到节点的 toolkit_dir/cuda12_compat，运行时加进 LD_LIBRARY_PATH）
+    cublas_cuda12_compat: Optional[str] = None
     gpu_burn: Optional[str] = None  # GPU Burn测试工具包
     nccl: Optional[str] = None  # NCCL源码包（编译NCCL库用）
     nccl_tests: Optional[str] = None  # NCCL-tests测试工具包
     openmpi: Optional[str] = None  # OpenMPI包（多机测试）
+    stream: str = "STREAM-master.zip"  # STREAM 源码包（内存带宽测试，step 46）
+    work_dir: Optional[str] = None  # 测试工作目录（节点侧），供下方目录以 ${work_dir} 引用
     build_dir: str = "/tmp/gpu-test-build"  # 本地编译目录
     toolkit_dir: str = "/opt/gpu-test/toolkit"  # 共享工具目录
     result_dir: str = "/opt/gpu-test/result"  # 测试结果目录
@@ -134,6 +144,56 @@ class TestPackagesConfig:
     compile_jobs: Optional[int] = None  # 编译并行进程数，None表示自动(nproc)
     compile_strategy: str = "single_node"  # 编译策略: local, single_node, role_based
     compile_role: str = "test_compile"  # 编译角色名称（role_based模式）
+    # ---- 各项测试的参数（口径沿用 aicloud-platform 的同名测试，None 表示用步骤里的默认值）----
+    # STREAM（step 46）：数组元素个数必须远大于 CPU 三级缓存，否则结果虚高
+    stream_array_size: int = 100000000
+    stream_channels: Optional[int] = None  # 手动指定有效内存通道数（dmidecode 读不到时用）
+    stream_mtps: Optional[int] = None  # 手动指定内存运行频率（MT/s）
+    stream_triad_gbs_min: Optional[float] = None  # Triad 验收值（GB/s）；不填则按理论带宽利用率判定
+    # cuBLAS（step 40）：各精度的迭代次数。DDD / SSS 收敛慢，用小迭代数；其余用 200
+    cublas_t: int = 200
+    cublas_t_ddd: int = 5
+    cublas_t_sss: int = 10
+    # NCCL（step 41 单机 / step 45 多节点）：要测的原语，None = 步骤的默认清单
+    nccl_test_items: Optional[List[str]] = None
+    nccl_test_algos: Optional[List[str]] = None  # step 41 每个原语按哪些算法各跑一遍，None = 只用默认算法
+    nccl_multi_test_items: Optional[List[str]] = None
+    # GPU Burn（step 44）：要跑的档位（dp / sp / tc），None = 只跑 tc
+    gpuburn_modes: Optional[List[str]] = None
+    gpuburn_temp_warn_c: float = 88  # 最高温度超过它给出散热提示
+    gpuburn_temp_max_c: float = 90  # 最高温度达到或超过它判失败
+    # sysbench（step 43）：每个线程档位的运行秒数
+    sysbench_time: int = 30
+    # 性能测试报告（step 47）的口径：internal = 内部口径，对照理论值和验收线（默认）；
+    # customer = 客户口径，结论由实测值与参照数据的差距得出，报告里不出现理论值和验收线（见 src/report/customer.py）。
+    # 命令行 --report-audience 优先于这里
+    report_audience: str = "internal"
+    # 客户口径用的参照数据：以前一次测试留下的数据（采集目录或 bundle_*.tar.gz），每一项取其中各节点的最佳值，
+    # 可以写多份（例如两台节点各自的采集包）。不写时用工具里记录的 A100 参照数据（customer.RECORDED_BASELINES），
+    # 所以只测一台节点也能出客户报告。
+    # 相对路径基于项目根目录；命令行 --report-baseline 优先于这里
+    report_baseline: Optional[List[str]] = None
+
+
+@dataclass
+class KdumpConfig:
+    """Kdump 崩溃转储配置（step 35）"""
+    enabled: bool = True
+    # 给抓取内核预留的内存（512M、2G……）；None = 按物理内存分档（见 utils/kdump_spec.py）
+    crashkernel: Optional[str] = None
+    crash_dir: str = "/var/crash"      # vmcore 在节点上的存放目录
+
+    def __post_init__(self):
+        self._validate()
+
+    def _validate(self):
+        # 这个值要原样写进节点上的配置文件和 GRUB：写法不对，要么在节点上才失败，要么被 shell 解释成别的东西
+        crash_dir = self.crash_dir if isinstance(self.crash_dir, str) else ""
+        if not crash_dir.startswith("/") or not re.fullmatch(r"[A-Za-z0-9._/+-]+", crash_dir):
+            raise ValueError(
+                f"kdump.crash_dir 必须是节点上的绝对路径，只能包含字母、数字和 . _ / + -，当前: {self.crash_dir!r}")
+        self.enabled = bool(self.enabled)
+        self.crashkernel = normalize_crashkernel(self.crashkernel)
 
 
 @dataclass
@@ -143,6 +203,7 @@ class VersionsConfig:
     nvidia_driver: NvidiaDriverConfig = field(default_factory=NvidiaDriverConfig)
     mlnx_ofed: MlnxOfedConfig = field(default_factory=MlnxOfedConfig)
     kernel: KernelConfig = field(default_factory=KernelConfig)
+    kdump: KdumpConfig = field(default_factory=KdumpConfig)
     openssh: OpenSSHConfig = field(default_factory=OpenSSHConfig)
     apt_mirror: AptMirrorConfig = field(default_factory=AptMirrorConfig)
     nccl: NCCLConfig = field(default_factory=NCCLConfig)
@@ -266,7 +327,9 @@ class ConfigLoader:
                 devices=storage_template_raw.get("devices", []),
                 mount_point=storage_template_raw.get("mount_point", "/ssd"),
                 filesystem=storage_template_raw.get("filesystem", "ext4"),
-                format_disk=storage_template_raw.get("format_disk", True)
+                # 默认不格式化，与 nodes[].storage 和 StorageConfig 的默认值一致。
+                # 这里曾默认 True：批量配置漏写 format_disk 就等于同意清盘
+                format_disk=storage_template_raw.get("format_disk", False)
             )
 
         # 解析认证模板
@@ -317,6 +380,13 @@ class ConfigLoader:
             dns_servers=time_sync_raw.get("dns_servers", "223.5.5.5")
         )
 
+        # 解析节点侧联网代理（跳板机上跑 http 代理，节点 apt/在线下载走它；不配置=直连）
+        node_proxy_raw = raw.get("node_proxy", {})
+        node_proxy = NodeProxyConfig(
+            address=node_proxy_raw.get("address", ""),
+            no_proxy=node_proxy_raw.get("no_proxy", NodeProxyConfig.no_proxy),
+        )
+
         # 解析网络配置
         network_raw = raw.get("network", {})
 
@@ -336,45 +406,20 @@ class ConfigLoader:
                 min_bandwidth_percent=ib_write_bw_raw.get("min_bandwidth_percent", 90.0)
             )
 
-        # 解析旧格式 - 向后兼容
-        nics = {}
-        for nic_name, nic_raw in network_raw.get("nics", {}).items():
-            nics[nic_name] = NICConfig(
-                pattern=nic_raw.get("pattern", ""),
-                count=nic_raw.get("count", 0),
-                net_prefix=nic_raw.get("net_prefix", "")
-            )
+        # 解析设备一致性检查配置（step 00），写错在这里就报错
+        device_check_raw = network_raw.get("device_consistency_check")
+        device_consistency_check = (
+            self._parse_device_check_config(device_check_raw) if device_check_raw else None
+        )
 
-        # 解析网卡重命名配置
-        nic_rename = None
-        nic_rename_raw = network_raw.get("nic_rename", {})
-        if nic_rename_raw:
-            mappings = []
-            for m in nic_rename_raw.get("mappings", []):
-                mapping = NICMappingConfig(
-                    source_pattern=m.get("source_pattern", ""),
-                    target_name=m.get("target_name", ""),
-                    nic_type=m.get("nic_type", "unknown"),
-                    enabled=m.get("enabled", True)
-                )
-                mappings.append(mapping)
-
-            nic_rename = NICRenameConfig(
-                enabled=nic_rename_raw.get("enabled", False),
-                mappings=mappings,
-                create_udev_rules=nic_rename_raw.get("create_udev_rules", True),
-                backup_original=nic_rename_raw.get("backup_original", True),
-                skip_if_exists=nic_rename_raw.get("skip_if_exists", True),
-                dry_run=nic_rename_raw.get("dry_run", False)
-            )
-
+        # 旧格式的 nics（pattern 匹配）和 nic_rename（udev 改名）两段已随 nic_mapper / nic_renamer
+        # 一起删除：从来没有消费方。写了这两段的配置现在会被静默忽略
         network = NetworkConfig(
             management=management,
             compute=compute,
             storage=storage,
             ib_write_bw=ib_write_bw,
-            nics=nics,
-            nic_rename=nic_rename,
+            device_consistency_check=device_consistency_check,
             # 旧格式字段
             compute_nics=network_raw.get("compute_nics", []),
             storage_nics=network_raw.get("storage_nics", []),
@@ -426,6 +471,7 @@ class ConfigLoader:
             node_batch=node_batch,
             nfs=nfs,
             time_sync=time_sync,
+            node_proxy=node_proxy,
             network=network,
             ssh_key=ssh_key,
             deployment=deployment
@@ -702,6 +748,72 @@ class ConfigLoader:
             theoretical_bandwidth_gbps=raw.get("theoretical_bandwidth_gbps", 100.0)
         )
 
+    # network.device_consistency_check 接受的字段。DeviceCheckConfig 里的 expected_*_count 和
+    # *_name_pattern 在代码里没有消费方，写进配置等于配了不生效，所以不接受
+    DEVICE_CHECK_KEYS = ("enabled", "check_items", "check_rdma", "check_ethernet",
+                         "check_gpu", "check_nvme", "tolerance_level")
+    DEVICE_CHECK_ITEMS = {
+        "network_adapters": ("check_rdma", "check_ethernet"),
+        "gpu_cards": ("check_gpu",),
+        "nvme_disks": ("check_nvme",),
+    }
+
+    def _parse_device_check_config(self, raw: Dict) -> DeviceCheckConfig:
+        """
+        解析 step 00 的设备一致性检查配置
+
+        Args:
+            raw: network.device_consistency_check 的原始内容
+
+        Returns:
+            DeviceCheckConfig
+
+        Raises:
+            ValueError: 含不支持的项、类型不对或容忍级别非法
+        """
+        where = "network.device_consistency_check"
+        if not isinstance(raw, dict):
+            raise ValueError(f"{where} 必须是键值对")
+
+        unknown = sorted(set(raw) - set(self.DEVICE_CHECK_KEYS))
+        if unknown:
+            raise ValueError(
+                f"{where} 含不支持的字段: {', '.join(unknown)}；可用: {', '.join(self.DEVICE_CHECK_KEYS)}"
+            )
+
+        values = {key: raw[key] for key in
+                  ("enabled", "check_rdma", "check_ethernet", "check_gpu", "check_nvme") if key in raw}
+        for key, value in values.items():
+            if not isinstance(value, bool):
+                raise ValueError(f"{where}.{key} 必须是 true 或 false，当前: {value!r}")
+
+        tolerance = raw.get("tolerance_level", "strict")
+        if tolerance not in ("strict", "moderate", "lenient"):
+            raise ValueError(
+                f"{where}.tolerance_level 必须是 strict / moderate / lenient，当前: {tolerance!r}"
+            )
+
+        config = DeviceCheckConfig(tolerance_level=tolerance, **values)
+
+        # check_items 是列表写法，给出时由它决定检查哪几类设备
+        items = raw.get("check_items")
+        if items is not None:
+            if not isinstance(items, list):
+                raise ValueError(f"{where}.check_items 必须是列表")
+            bad = [str(item) for item in items if item not in self.DEVICE_CHECK_ITEMS]
+            if bad:
+                raise ValueError(
+                    f"{where}.check_items 含未知项: {', '.join(bad)}；"
+                    f"可用: {', '.join(self.DEVICE_CHECK_ITEMS)}"
+                )
+            for field_name in ("check_rdma", "check_ethernet", "check_gpu", "check_nvme"):
+                setattr(config, field_name, False)
+            for item in items:
+                for field_name in self.DEVICE_CHECK_ITEMS[item]:
+                    setattr(config, field_name, True)
+
+        return config
+
     def _parse_versions_config(self, raw: Dict) -> VersionsConfig:
         """解析版本配置"""
         # 解析CUDA
@@ -756,6 +868,18 @@ class ConfigLoader:
             specify=kernel_raw.get("specify", {"version": None})
         )
 
+        # 解析Kdump：写错的字段名在加载时报告，不让它悄悄不起作用
+        kdump_raw = raw.get("kdump") or {}
+        unknown = sorted(set(kdump_raw) - {"enabled", "crashkernel", "crash_dir"})
+        if unknown:
+            raise ValueError(
+                f"kdump 含不支持的字段: {', '.join(unknown)}；可用: enabled, crashkernel, crash_dir")
+        kdump = KdumpConfig(
+            enabled=kdump_raw.get("enabled", True),
+            crashkernel=kdump_raw.get("crashkernel"),
+            crash_dir=kdump_raw.get("crash_dir", "/var/crash")
+        )
+
         # 解析OpenSSH
         openssh_raw = raw.get("openssh", {})
         openssh = OpenSSHConfig(
@@ -782,13 +906,30 @@ class ConfigLoader:
 
         # 解析性能测试软件包配置
         test_raw = raw.get("test_packages", {})
+        # 写错的口径名如果被当成默认值，给客户的报告会悄悄变成内部口径，所以在这里就报错
+        report_audience = test_raw.get("report_audience", "internal")
+        if report_audience not in REPORT_AUDIENCES:
+            raise ValueError(f"test_packages.report_audience 只能是 internal（内部口径）或 customer（客户口径），"
+                             f"当前: {report_audience!r}")
+        # 可以是一份，也可以是多份（例如两台节点各自的采集包），统一成列表；写错的类型不能被悄悄当成没有参照
+        report_baseline = test_raw.get("report_baseline")
+        if isinstance(report_baseline, str):
+            report_baseline = [report_baseline]
+        if report_baseline is not None and (not isinstance(report_baseline, list)
+                                            or not all(isinstance(item, str) for item in report_baseline)):
+            raise ValueError(f"test_packages.report_baseline 必须是以前测试数据的路径（采集目录或 bundle_*.tar.gz），"
+                             f"可以写多个，当前: {report_baseline!r}")
         test_packages = TestPackagesConfig(
             packages_dir=test_raw.get("packages_dir", "packages"),
             cublas_bench=test_raw.get("cublas_bench", None),
+            cublas_bench_cuda13=test_raw.get("cublas_bench_cuda13", None),
+            cublas_warmup=test_raw.get("cublas_warmup", 20),
+            cublas_cuda12_compat=test_raw.get("cublas_cuda12_compat", None),
             gpu_burn=test_raw.get("gpu_burn", None),
             nccl=test_raw.get("nccl", None),
             nccl_tests=test_raw.get("nccl_tests", None),
             openmpi=test_raw.get("openmpi", None),
+            work_dir=test_raw.get("work_dir", None),
             build_dir=test_raw.get("build_dir", "/tmp/gpu-test-build"),
             toolkit_dir=test_raw.get("toolkit_dir", "/opt/gpu-test/toolkit"),
             result_dir=test_raw.get("result_dir", "/opt/gpu-test/result"),
@@ -798,7 +939,24 @@ class ConfigLoader:
             nccl_test_size=test_raw.get("nccl_test_size", "8G"),
             compile_jobs=test_raw.get("compile_jobs", None),
             compile_strategy=test_raw.get("compile_strategy", "single_node"),
-            compile_role=test_raw.get("compile_role", "test_compile")
+            compile_role=test_raw.get("compile_role", "test_compile"),
+            stream=test_raw.get("stream", "STREAM-master.zip"),
+            stream_array_size=test_raw.get("stream_array_size", 100000000),
+            stream_channels=test_raw.get("stream_channels"),
+            stream_mtps=test_raw.get("stream_mtps"),
+            stream_triad_gbs_min=test_raw.get("stream_triad_gbs_min"),
+            cublas_t=test_raw.get("cublas_t", 200),
+            cublas_t_ddd=test_raw.get("cublas_t_ddd", 5),
+            cublas_t_sss=test_raw.get("cublas_t_sss", 10),
+            nccl_test_items=test_raw.get("nccl_test_items"),
+            nccl_test_algos=test_raw.get("nccl_test_algos"),
+            nccl_multi_test_items=test_raw.get("nccl_multi_test_items"),
+            gpuburn_modes=test_raw.get("gpuburn_modes"),
+            gpuburn_temp_warn_c=test_raw.get("gpuburn_temp_warn_c", 88),
+            gpuburn_temp_max_c=test_raw.get("gpuburn_temp_max_c", 90),
+            sysbench_time=test_raw.get("sysbench_time", 30),
+            report_audience=report_audience,
+            report_baseline=report_baseline,
         )
 
         versions = VersionsConfig(
@@ -806,6 +964,7 @@ class ConfigLoader:
             nvidia_driver=nvidia_driver,
             mlnx_ofed=mlnx_ofed,
             kernel=kernel,
+            kdump=kdump,
             openssh=openssh,
             apt_mirror=apt_mirror,
             nccl=nccl,
@@ -851,18 +1010,71 @@ class ConfigLoader:
             if tp.packages_dir and not os.path.isabs(tp.packages_dir):
                 tp.packages_dir = str(project_root / tp.packages_dir)
 
-            # 解析目录路径：build_dir, toolkit_dir, result_dir, log_dir
-            for dir_attr in ['build_dir', 'toolkit_dir', 'result_dir', 'log_dir']:
+            # 客户口径的参照数据：只在控制机上读取，相对路径同样基于项目根目录
+            if tp.report_baseline:
+                tp.report_baseline = [path if os.path.isabs(path) else str(project_root / path)
+                                      for path in tp.report_baseline]
+
+            # 解析目录路径：work_dir, build_dir, toolkit_dir, result_dir, log_dir
+            # work_dir 排最前，其余目录可用 ${work_dir} 引用它
+            for dir_attr in ['work_dir', 'build_dir', 'toolkit_dir', 'result_dir', 'log_dir']:
                 dir_val = getattr(tp, dir_attr, None)
-                if dir_val and not os.path.isabs(dir_val):
-                    setattr(tp, dir_attr, str(project_root / dir_val))
+                if not dir_val:
+                    continue
+                # 占位符必须在 isabs 判断之前展开："${work_dir}/x" 不以 / 开头，
+                # 不展开会被当成相对路径拼上本地项目根目录，再作为节点侧路径执行
+                dir_val = self._expand_placeholders(dir_val, tp, f"test_packages.{dir_attr}")
+                if not os.path.isabs(dir_val):
+                    dir_val = str(project_root / dir_val)
+                setattr(tp, dir_attr, os.path.normpath(dir_val))
 
             # 解析包路径：相对路径基于 packages_dir
             packages_dir = tp.packages_dir  # 已解析为绝对路径
-            for pkg_attr in ['cublas_bench', 'gpu_burn', 'nccl', 'nccl_tests', 'openmpi']:
+            for pkg_attr in ['cublas_bench', 'cublas_bench_cuda13', 'gpu_burn', 'nccl', 'nccl_tests', 'openmpi', 'stream']:
                 pkg_val = getattr(tp, pkg_attr, None)
                 if pkg_val and not os.path.isabs(pkg_val):
                     setattr(tp, pkg_attr, os.path.join(packages_dir, pkg_val))
+
+    _PLACEHOLDER_RE = re.compile(r"\$\{([^}]+)\}")
+
+    def _expand_placeholders(self, value: str, tp: TestPackagesConfig, where: str) -> str:
+        """
+        展开 ${xxx} 占位符，xxx 为 test_packages 中已配置的字符串字段（如 work_dir）
+
+        Args:
+            value: 待展开的目录值
+            tp: test_packages 配置
+            where: 字段位置，用于报错
+
+        Returns:
+            展开后的目录值
+
+        Raises:
+            ValueError: 引用了未配置的字段，或展开后仍残留 $
+        """
+        def _sub(match):
+            name = match.group(1)
+            ref = getattr(tp, name, None)
+            if not isinstance(ref, str) or not ref:
+                raise ValueError(
+                    f"{where} 引用了 ${{{name}}}，但 test_packages.{name} 未配置或不是字符串"
+                )
+            return ref
+
+        # 被引用的字段自身也可能含占位符，多轮展开直到不再变化（循环引用靠轮数上限兜底）
+        expanded = value
+        for _ in range(10):
+            new_val = self._PLACEHOLDER_RE.sub(_sub, expanded)
+            if new_val == expanded:
+                break
+            expanded = new_val
+
+        # 目录最终拼进节点侧命令经 shell 执行，残留的 $ 会被远端 shell 展开成空，必须在此拦下
+        if "$" in expanded:
+            raise ValueError(
+                f"{where} 含有无法解析的变量: {value}（仅支持 ${{字段名}} 写法）"
+            )
+        return expanded
 
     def validate(self) -> List[str]:
         """验证配置完整性"""
@@ -904,11 +1116,23 @@ class ConfigLoader:
                     # 必须指定登录用户
                     if not node.username:
                         errors.append(f"节点[{i}]必须指定登录用户 (username)")
-                    if node.storage:
-                        try:
-                            node.storage._validate()
-                        except ValueError as e:
-                            errors.append(f"节点[{i}]存储配置错误: {e}")
+
+        # 存储配置校验：逐个写的 nodes[] 和批量节点（共享 storage_template）都要查，
+        # 在连集群之前就把"没写盘 / 盘数不够 / 类型写错"拦下来。
+        # 批量节点的存储配置内容相同，按内容去重，同一种错误只报一次
+        reported = set()
+        for node in self.cluster_config.nodes:
+            storage = node.storage
+            if not storage:
+                continue
+            key = (storage.type, storage.device, tuple(storage.devices or ()), storage.mount_point)
+            if key in reported:
+                continue
+            reported.add(key)
+            try:
+                storage._validate()
+            except ValueError as e:
+                errors.append(f"节点 {node.hostname} 的存储配置错误: {e}")
 
         return errors
 

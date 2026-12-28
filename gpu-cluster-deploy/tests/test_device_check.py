@@ -3,6 +3,7 @@
 """
 
 import os
+import re
 import sys
 import unittest
 from datetime import datetime
@@ -14,11 +15,12 @@ sys.path.insert(0, str(os.path.join(os.path.dirname(__file__), "..", "src")))
 from models.device_check import (
     DeviceInfo, DeviceType, DeviceStatus, ConsistencyLevel,
     NodeDeviceSnapshot, DeviceDifference, ConsistencyReport,
-    DeviceCheckConfig, GPUTopologyInfo, TopologyCheckResult, FixSuggestion
+    DeviceCheckConfig, GPUTopologyInfo, TopologyCheckResult, FixSuggestion,
+    normalize_pci_address
 )
-from network.ibdev_parser import IbdevParser, IbdevMapping
 from network.device_checker import DeviceConsistencyChecker
 from network.fix_suggestions import FixSuggestionGenerator
+from network.gpu_topo_checker import GPUTopologyChecker
 
 
 class TestDeviceModels(unittest.TestCase):
@@ -104,78 +106,6 @@ class TestDeviceModels(unittest.TestCase):
         self.assertEqual(config.tolerance_level, "strict")
 
 
-class TestIbdevParser(unittest.TestCase):
-    """ibdev2netdev解析器测试"""
-
-    def setUp(self):
-        """初始化解析器"""
-        self.parser = IbdevParser()
-
-    def test_parse_standard_output(self):
-        """测试解析标准输出"""
-        output = """
-mlx5_0 port 1 ==> ib0 (Active) 200Gbps(InfiniBand)
-mlx5_1 port 1 ==> ib1 (Active) 200Gbps(InfiniBand)
-mlx5_2 port 1 ==> eth2 (Active) 100Gbps(Ethernet)
-"""
-        mappings = self.parser.parse(output)
-        self.assertEqual(len(mappings), 3)
-
-        self.assertEqual(mappings[0].rdma_device, "mlx5_0")
-        self.assertEqual(mappings[0].port, 1)
-        self.assertEqual(mappings[0].netdev, "ib0")
-        self.assertEqual(mappings[0].state, "Active")
-
-    def test_parse_down_device(self):
-        """测试解析Down状态设备"""
-        output = "mlx5_0 port 1 ==> ib0 (Down)"
-        mappings = self.parser.parse(output)
-        self.assertEqual(len(mappings), 1)
-        self.assertEqual(mappings[0].state, "Down")
-
-    def test_parse_empty_output(self):
-        """测试解析空输出"""
-        mappings = self.parser.parse("")
-        self.assertEqual(len(mappings), 0)
-
-    def test_get_rdma_to_netdev_map(self):
-        """测试获取RDMA到网络设备映射"""
-        output = """
-mlx5_0 port 1 ==> ib0 (Active)
-mlx5_1 port 1 ==> ib1 (Active)
-"""
-        self.parser.parse(output)
-        rdma_map = self.parser.get_rdma_to_netdev_map()
-
-        self.assertEqual(rdma_map["mlx5_0"], "ib0")
-        self.assertEqual(rdma_map["mlx5_1"], "ib1")
-
-    def test_get_active_devices(self):
-        """测试获取Active设备"""
-        output = """
-mlx5_0 port 1 ==> ib0 (Active)
-mlx5_1 port 1 ==> ib1 (Down)
-mlx5_2 port 1 ==> ib2 (Active)
-"""
-        self.parser.parse(output)
-        active = self.parser.get_active_devices()
-        self.assertEqual(len(active), 2)
-
-    def test_device_summary(self):
-        """测试设备摘要"""
-        output = """
-mlx5_0 port 1 ==> ib0 (Active) 200Gbps
-mlx5_1 port 1 ==> eth1 (Active) 100Gbps
-"""
-        self.parser.parse(output)
-        summary = self.parser.get_device_summary()
-
-        self.assertEqual(summary["total_devices"], 2)
-        self.assertEqual(summary["active_devices"], 2)
-        self.assertEqual(summary["infiniband_devices"], 1)
-        self.assertEqual(summary["ethernet_devices"], 1)
-
-
 class TestDeviceConsistencyChecker(unittest.TestCase):
     """设备一致性检查器测试"""
 
@@ -226,6 +156,56 @@ class TestDeviceConsistencyChecker(unittest.TestCase):
         self.assertIn("consistent", summary)
         self.assertIn("level", summary)
         self.assertEqual(summary["node_count"], 1)
+
+    # ---- 设备编号连续性检查 ----
+
+    @staticmethod
+    def _snapshot(hostname, names, device_type=DeviceType.RDMA):
+        """构造只含一种设备类型的节点快照"""
+        snapshot = NodeDeviceSnapshot(hostname=hostname, timestamp=datetime.now().isoformat())
+        devices = [DeviceInfo(name=n, device_type=device_type) for n in names]
+        if device_type == DeviceType.RDMA:
+            snapshot.rdma_devices = devices
+        elif device_type == DeviceType.GPU:
+            snapshot.gpu_devices = devices
+        return snapshot
+
+    def test_sequence_ignores_separately_numbered_device(self):
+        """回归：8 张 rail 卡 mlx5_0~7 之外另有一张单独编号的卡，不算缺卡"""
+        names = [f"mlx5_{i}" for i in range(8)] + ["mlx5_14"]
+        snapshots = [self._snapshot(h, names) for h in ("node01", "node02", "node03")]
+
+        diffs = DeviceConsistencyChecker()._check_device_sequence(
+            snapshots, DeviceType.RDMA, "rdma_devices")
+
+        self.assertEqual(diffs, [])
+
+    def test_sequence_reports_single_missing_index(self):
+        """固定命名下中间缺一张卡（缺 mlx5_4）要能报出来"""
+        names = [f"mlx5_{i}" for i in range(8) if i != 4]
+
+        diffs = DeviceConsistencyChecker()._check_device_sequence(
+            [self._snapshot("node01", names)], DeviceType.RDMA, "rdma_devices")
+
+        self.assertEqual(len(diffs), 1)
+        self.assertEqual(diffs[0].status, DeviceStatus.MISMATCH)
+        self.assertEqual(diffs[0].affected_nodes, ["node01"])
+        self.assertIn("缺少索引 4", diffs[0].details)
+
+    def test_check_cluster_rail_plus_extra_device_is_consistent(self):
+        """端到端：各节点设备完全相同（rail 卡 + 单独编号的卡）时判为一致"""
+        mock_data = {
+            "ls -1 /sys/class/infiniband/": "\n".join([f"mlx5_{i:02d}" for i in range(8)] + ["mlx5_14"]),
+            "ls -1 /sys/class/net/": "lo\neth2\nusb0\n" + "\n".join(f"eth{i:02d}" for i in range(8)),
+            "nvidia-smi": "\n".join(
+                f"{i}, NVIDIA H100 80GB HBM3, 0000:{i:02d}:00.0, 590.44.01" for i in range(8)),
+        }
+        checker = DeviceConsistencyChecker(execute_func=self._create_mock_execute_func(mock_data))
+
+        report = checker.check_cluster(["node01", "node02", "node03"])
+
+        self.assertEqual(report.overall_level, ConsistencyLevel.CONSISTENT)
+        self.assertEqual(report.difference_count, 0)
 
 
 class TestFixSuggestionGenerator(unittest.TestCase):
@@ -387,6 +367,143 @@ class TestTopologyCheckResult(unittest.TestCase):
         self.assertEqual(result.hostname, "node01")
         self.assertEqual(len(result.gpu_topologies), 1)
         self.assertEqual(len(result.issues), 1)
+
+
+class TestGPUTopologyChecker(unittest.TestCase):
+    """GPU 拓扑检查器
+
+    夹具取自真实集群（H100 ×8、驱动 580）：nvidia-smi 的 PCI 地址是 16 位 domain 加大写，
+    topo -m 的表头带 ANSI 加粗转义并含 NIC 列。假执行器的 sysfs 只认归一化后的地址。
+    """
+
+    GPU_PCI = ["18", "2A", "3A", "5D", "84", "8B", "91", "E4"]          # nvidia-smi 口径（大写）
+    RDMA_PCI = ["19", "29", "3B", "5C", "85", "8A", "A1", "B1", "C1"]
+    NUMA0_BUSES = {"18", "2a", "3a", "5d", "19", "29", "3b", "5c"}
+
+    @classmethod
+    def _topo_text(cls, without_nvlink=()):
+        """按真实格式造 nvidia-smi topo -m 的输出"""
+        n = len(cls.GPU_PCI)
+        header = ("\t\x1b[4m" + "\t".join(f"GPU{i}" for i in range(n))
+                  + "\tNIC0\tNIC1\tCPU Affinity\tNUMA Affinity\tGPU NUMA ID\x1b[0m")
+        rows = [header]
+        for i in range(n):
+            cells = [
+                " X " if i == j else "SYS" if (i in without_nvlink or j in without_nvlink) else "NV18"
+                for j in range(n)
+            ]
+            rows.append(f"GPU{i}\t" + "\t".join(cells) + "\tPIX\tNODE\t0-47\t0\t\tN/A")
+        rows += ["NIC0\tPIX\tNODE\t X \tNODE", "", "Legend:", "  X    = Self",
+                 "  NV18 = Connection traversing a bonded set of 18 NVLinks"]
+        return "\n".join(rows)
+
+    @classmethod
+    def _make_execute(cls, topo_text=None, nvlink_status=""):
+        """造假执行器：sysfs 只认小写、4 位 domain 的地址，不归一化就读不到 NUMA"""
+        def execute(hostname, command):
+            if command.startswith("nvidia-smi topo -m"):
+                return {"success": True, "stdout": cls._topo_text() if topo_text is None else topo_text}
+            if command.startswith("nvidia-smi nvlink --status"):
+                return {"success": True, "stdout": nvlink_status}
+            if command.startswith("nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv"):
+                return {"success": True, "stdout": "\n".join(
+                    f"{i}, NVIDIA H100 80GB HBM3, 00000000:{pci}:00.0" for i, pci in enumerate(cls.GPU_PCI))}
+            if command.startswith("ls -1 /sys/class/infiniband/"):
+                return {"success": True, "stdout": "\n".join(f"mlx5_{i:02d}" for i in range(len(cls.RDMA_PCI)))}
+
+            match = re.search(r"readlink -f /sys/class/infiniband/mlx5_(\d+)/device", command)
+            if match:
+                pci = cls.RDMA_PCI[int(match.group(1))].lower()
+                return {"success": True, "stdout": f"0000:{pci}:00.0"}
+
+            match = re.search(r"/sys/bus/pci/devices/([0-9A-Za-z:.]+)/numa_node", command)
+            if match:
+                address = match.group(1)
+                if not re.fullmatch(r"0000:[0-9a-f]{2}:00\.0", address):
+                    return {"success": True, "stdout": "-1"}
+                return {"success": True, "stdout": "0" if address.split(":")[1] in cls.NUMA0_BUSES else "1"}
+
+            return {"success": False, "stdout": "", "stderr": f"unexpected command: {command}"}
+        return execute
+
+    def test_normalize_pci_address(self):
+        """nvidia-smi 的 PCI 地址归一成 sysfs 口径"""
+        self.assertEqual(normalize_pci_address("00000000:2A:00.0"), "0000:2a:00.0")
+        self.assertEqual(normalize_pci_address("0000:1B:00.0"), "0000:1b:00.0")
+        self.assertEqual(normalize_pci_address("2A:00.0"), "0000:2a:00.0")
+        self.assertEqual(normalize_pci_address("0000:18:00.0"), "0000:18:00.0")
+
+    def test_node_topology_on_nvlink_h100(self):
+        """回归：健康的 H100 节点不能报"GPU 没有有效 NUMA 节点 / 没有 NVLink 连接\""""
+        checker = GPUTopologyChecker(execute_func=self._make_execute())
+
+        result = checker.check_node_topology("node033")
+
+        self.assertEqual(result.issues, [])
+        self.assertEqual([t.numa_node for t in result.gpu_topologies], [0, 0, 0, 0, 1, 1, 1, 1])
+        for t in result.gpu_topologies:
+            self.assertEqual(t.pci_address, f"0000:{self.GPU_PCI[t.gpu_index].lower()}:00.0")
+            self.assertEqual(t.nvlink_connections, [i for i in range(8) if i != t.gpu_index])
+            self.assertEqual(len(t.connected_rdma), 4 if t.numa_node == 0 else 5)
+
+    def test_node_topology_reports_partial_nvlink(self):
+        """只有部分 GPU 没有 NVLink 才算问题"""
+        checker = GPUTopologyChecker(
+            execute_func=self._make_execute(topo_text=self._topo_text(without_nvlink=(7,))))
+
+        result = checker.check_node_topology("node01")
+
+        self.assertEqual(len(result.issues), 1)
+        self.assertIn("以下GPU没有NVLink连接: GPU7", result.issues[0])
+
+    def test_node_topology_pcie_only_is_not_an_issue(self):
+        """整机都没有 NVLink（PCIe 卡机型）是正常形态，不告警"""
+        topo = self._topo_text(without_nvlink=range(8))
+        status = "GPU 0: NVIDIA GeForce RTX 4090 (UUID: GPU-x)\n\t Link 0: <inactive>\n"
+        checker = GPUTopologyChecker(execute_func=self._make_execute(topo_text=topo, nvlink_status=status))
+
+        result = checker.check_node_topology("node01")
+
+        self.assertFalse(any("NVLink" in issue for issue in result.issues))
+
+    def test_nvlink_falls_back_to_status_when_matrix_unreadable(self):
+        """topo -m 解析不出对端时，用 nvlink --status 的激活链路数判断有无 NVLink"""
+        status = "\n".join(
+            f"GPU {i}: NVIDIA H100 80GB HBM3 (UUID: GPU-x)\n"
+            + "\n".join(f"\t Link {k}: 26.562 GB/s" for k in range(18))
+            for i in range(8)
+        )
+        checker = GPUTopologyChecker(execute_func=self._make_execute(
+            topo_text="(nvidia-smi topo 不可用)", nvlink_status=status))
+
+        result = checker.check_node_topology("node01")
+
+        self.assertTrue(all(t.nvlink_active_links == 18 for t in result.gpu_topologies))
+        self.assertFalse(any("NVLink" in issue for issue in result.issues))
+
+    def test_parse_nvlink_status_counts_active_links_only(self):
+        """未激活的链路（<inactive>）不计入"""
+        status = ("GPU 0: NVIDIA H100 80GB HBM3 (UUID: GPU-a)\n\t Link 0: 26.562 GB/s\n\t Link 1: <inactive>\n"
+                  "GPU 1: NVIDIA H100 80GB HBM3 (UUID: GPU-b)\n\t Link 0: 26.562 GB/s\n\t Link 2: 26.562 GB/s\n")
+
+        counts = GPUTopologyChecker._parse_nvlink_status({"success": True, "stdout": status})
+
+        self.assertEqual(counts, {0: 1, 1: 2})
+
+    def test_numa_lookup_uses_normalized_pci_address(self):
+        """不归一化 PCI 地址时 sysfs 读不到，NUMA 全是 -1（旧 bug 的表现）"""
+        raw_checker = GPUTopologyChecker(execute_func=self._make_execute())
+        # 让归一化失效，模拟旧实现直接拿 nvidia-smi 的地址去读
+        import network.gpu_topo_checker as module
+        original = module.normalize_pci_address
+        module.normalize_pci_address = lambda address: address
+        try:
+            result = raw_checker.check_node_topology("node01")
+        finally:
+            module.normalize_pci_address = original
+
+        self.assertTrue(all(t.numa_node == -1 for t in result.gpu_topologies))
+        self.assertTrue(any("没有有效的NUMA节点" in issue for issue in result.issues))
 
 
 if __name__ == "__main__":

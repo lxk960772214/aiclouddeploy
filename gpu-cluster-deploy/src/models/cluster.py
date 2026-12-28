@@ -6,6 +6,9 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any
 from enum import Enum
 
+# 用相对导入：本包既会以 src.models 出现，也会在步骤/网络模块里被当成顶层包 models 导入
+from .device_check import DeviceCheckConfig
+
 
 class NodeRole(Enum):
     """节点角色"""
@@ -73,19 +76,27 @@ class StorageConfig:
     format_disk: bool = False  # 是否格式化磁盘（默认不格式化，防止数据丢失）
 
     def _validate(self):
-        """验证存储配置"""
-        if self.type == StorageType.SINGLE:
-            if not self.device and not self.devices:
-                raise ValueError("single模式需要指定device或devices")
-        elif self.type in (StorageType.RAID1, StorageType.RAID10):
-            if not self.devices or len(self.devices) < 2:
-                raise ValueError(f"{self.type.value}模式需要至少2个设备")
-            if self.type == StorageType.RAID10 and len(self.devices) < 4:
-                raise ValueError("RAID10模式需要至少4个设备")
+        """验证存储配置（ConfigLoader.validate 调用）
+
+        type 从 YAML 加载时是字符串，手工构造时可能是 StorageType，两种都要认。
+        曾经只和 StorageType 枚举比较，对真实配置恒不命中，等于没有校验。
+        """
+        storage_type = self.type.value if isinstance(self.type, StorageType) else self.type
+        min_devices = {"single": 1, "raid1": 2, "raid10": 4}.get(storage_type)
+        if min_devices is None:
+            raise ValueError(f"未知的存储类型: {storage_type}（可选 single / raid1 / raid10）")
+        device_count = len(self.devices) if self.devices else (1 if self.device else 0)
+        if device_count < min_devices:
+            if storage_type == "single":
+                raise ValueError("single 模式需要指定 device 或 devices")
+            raise ValueError(
+                f"{storage_type} 模式需要至少 {min_devices} 个设备，当前只有 {device_count} 个")
 
     def to_dict(self) -> Dict:
+        # ConfigLoader 从 YAML 加载时 type 是字符串，手工构造时才可能是 StorageType 枚举
+        storage_type = self.type.value if isinstance(self.type, StorageType) else self.type
         return {
-            "type": self.type.value,
+            "type": storage_type,
             "device": self.device,
             "devices": self.devices,
             "mount_point": self.mount_point,
@@ -165,11 +176,29 @@ class TimeSyncConfig:
 
 
 @dataclass
-class NICConfig:
-    """网卡配置"""
-    pattern: str
-    count: int
-    net_prefix: str
+class NodeProxyConfig:
+    """节点侧联网代理配置（最简版：跳板机上跑一个 http 代理，节点 apt/在线下载走它）
+
+    只覆盖"节点自己发起"的联网：
+    - apt：step_0g 写 /etc/apt/apt.conf.d/95proxy
+    - 节点上 smart_download 的 wget/curl：注入 http_proxy/https_proxy 环境变量
+    大文件（CUDA/驱动/OFED）由控制机下载分发，不走这里的代理。
+    不配置该段 = 节点直连，工具行为与原来完全一致。
+
+    address 用 http:// 代理即可（https 请求经 CONNECT 隧道走同一个代理）。
+    """
+    address: str = ""       # 如 http://10.100.9.254:3128（跳板机内网IP）
+    no_proxy: str = "localhost,127.0.0.1,10.100.0.0/16,.svc,.cluster.local"
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.address)
+
+    def to_dict(self) -> Dict:
+        return {
+            "address": self.address,
+            "no_proxy": self.no_proxy,
+        }
 
 
 @dataclass
@@ -213,26 +242,6 @@ class IBWriteBWConfig:
 
 
 @dataclass
-class NICMappingConfig:
-    """网卡映射配置（简化版）"""
-    source_pattern: str  # 源名称模式
-    target_name: str  # 目标名称模板
-    nic_type: str = "unknown"  # rdma | ethernet | unknown
-    enabled: bool = True
-
-
-@dataclass
-class NICRenameConfig:
-    """网卡重命名配置"""
-    enabled: bool = False
-    mappings: List[NICMappingConfig] = field(default_factory=list)
-    create_udev_rules: bool = True
-    backup_original: bool = True
-    skip_if_exists: bool = True
-    dry_run: bool = False
-
-
-@dataclass
 class SSHKeyConfig:
     """SSH免密登录配置"""
     enabled: bool = True  # 是否启用免密配置
@@ -254,9 +263,9 @@ class SSHKeyConfig:
 class NetworkConfig:
     """网络配置
 
-    支持两种配置格式:
-    1. 新格式: management/compute/storage 独立配置
-    2. 旧格式: compute_nics/storage_nics/management_nics 列表 + nics pattern配置
+    两种写法，都只被 step 34（NFS 走存储网）、step 45（计算网网卡）和 IPResolver 消费：
+    1. 新格式: management/compute/storage 各一段（NetworkTypeConfig）
+    2. 旧格式: compute_nics/storage_nics/management_nics 列表
     """
     # 新格式 - 独立网络类型配置
     management: Optional[NetworkTypeConfig] = None
@@ -268,19 +277,9 @@ class NetworkConfig:
     compute_nics: List[str] = field(default_factory=list)
     storage_nics: List[str] = field(default_factory=list)
     management_nics: List[str] = field(default_factory=list)
-    nics: Dict[str, NICConfig] = field(default_factory=dict)
-    nic_rename: Optional[NICRenameConfig] = None  # 网卡重命名配置
 
-    def get_enabled_networks(self) -> Dict[str, NetworkTypeConfig]:
-        """获取所有启用的网络配置"""
-        result = {}
-        if self.management and self.management.enabled:
-            result['management'] = self.management
-        if self.compute and self.compute.enabled:
-            result['compute'] = self.compute
-        if self.storage and self.storage.enabled:
-            result['storage'] = self.storage
-        return result
+    # step 00 设备一致性检查（cluster.yaml 的 network.device_consistency_check），不配则用内置默认值
+    device_consistency_check: Optional[DeviceCheckConfig] = None
 
     def get_network_interfaces(self, network_type: str) -> List[str]:
         """获取指定网络类型的接口列表"""
@@ -294,13 +293,6 @@ class NetworkConfig:
             return self.compute_nics
         elif network_type == 'storage':
             return self.storage_nics
-        return []
-
-    def get_network_rdma_devices(self, network_type: str) -> List[str]:
-        """获取指定网络类型的RDMA设备列表"""
-        network = getattr(self, network_type, None)
-        if network and isinstance(network, NetworkTypeConfig):
-            return network.rdma_devices
         return []
 
     def has_network_config(self, network_type: str) -> bool:
@@ -328,11 +320,7 @@ class NetworkConfig:
             "compute_nics": self.compute_nics,
             "storage_nics": self.storage_nics,
             "management_nics": self.management_nics,
-            "nics": {k: {"pattern": v.pattern, "count": v.count, "net_prefix": v.net_prefix} for k, v in self.nics.items()},
-            "nic_rename": {
-                "enabled": self.nic_rename.enabled,
-                "mappings": [{"source_pattern": m.source_pattern, "target_name": m.target_name, "nic_type": m.nic_type, "enabled": m.enabled} for m in self.nic_rename.mappings]
-            } if self.nic_rename else None
+            "device_consistency_check": self.device_consistency_check.to_dict() if self.device_consistency_check else None,
         }
         return result
 
@@ -388,6 +376,7 @@ class ClusterConfig:
     node_batch: NodeBatchConfig = field(default_factory=NodeBatchConfig)  # 批量节点配置
     nfs: NFSConfig = field(default_factory=NFSConfig)
     time_sync: TimeSyncConfig = field(default_factory=TimeSyncConfig)
+    node_proxy: NodeProxyConfig = field(default_factory=NodeProxyConfig)
     network: NetworkConfig = field(default_factory=NetworkConfig)
     ssh_key: Optional["SSHKeyConfig"] = None  # SSH免密登录配置
     deployment: DeploymentConfig = field(default_factory=DeploymentConfig)

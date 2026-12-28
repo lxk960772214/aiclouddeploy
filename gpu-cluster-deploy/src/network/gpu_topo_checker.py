@@ -4,7 +4,7 @@ GPU拓扑检查器
 """
 
 import re
-from typing import List, Dict, Any, Optional, Callable
+from typing import List, Dict, Any, Optional, Callable, Tuple
 from dataclasses import dataclass, field
 
 import sys
@@ -12,8 +12,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from models.device_check import (
-    GPUTopologyInfo, TopologyCheckResult, DeviceInfo, DeviceType
+    GPUTopologyInfo, TopologyCheckResult, DeviceInfo, DeviceType, normalize_pci_address
 )
+
+# nvidia-smi topo -m 的表头带终端加粗转义序列
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 class GPUTopologyChecker:
@@ -70,6 +73,10 @@ class GPUTopologyChecker:
         if not gpu_result.get("success"):
             return topologies
 
+        # 每个节点只查一次：各 RDMA 设备的 NUMA 归属、GPU 之间的 NVLink 关系
+        rdma_numa = self._get_rdma_numa_map(hostname)
+        nvlink_peers, nvlink_active_links = self._get_nvlink_info(hostname)
+
         lines = gpu_result.get("stdout", "").strip().split("\n")
 
         for line in lines:
@@ -83,34 +90,34 @@ class GPUTopologyChecker:
             try:
                 gpu_index = int(parts[0])
                 gpu_name = parts[1]
-                pci_address = parts[2]
+                # nvidia-smi 的 PCI 地址是 16 位 domain 加大写，sysfs 是 4 位 domain 加小写
+                pci_address = normalize_pci_address(parts[2])
 
-                # 获取NUMA节点
-                numa_node = self._get_gpu_numa_node(hostname, pci_address)
+                numa_node = self._read_numa_node(hostname, pci_address)
 
-                # 获取连接的RDMA设备
-                connected_rdma = self._get_connected_rdma(hostname, pci_address, numa_node)
+                # 与 GPU 同 NUMA 节点的 RDMA 设备（按 NUMA 亲和性判断连接关系）
+                connected_rdma = (
+                    [name for name, numa in rdma_numa.items() if numa == numa_node]
+                    if numa_node >= 0 else []
+                )
 
-                # 获取NVLink连接
-                nvlink_connections = self._get_nvlink_connections(hostname, gpu_index)
-
-                topology = GPUTopologyInfo(
+                topologies.append(GPUTopologyInfo(
                     gpu_index=gpu_index,
                     gpu_name=gpu_name,
                     pci_address=pci_address,
                     numa_node=numa_node,
                     connected_rdma=connected_rdma,
-                    nvlink_connections=nvlink_connections
-                )
-                topologies.append(topology)
+                    nvlink_connections=nvlink_peers.get(gpu_index, []),
+                    nvlink_active_links=nvlink_active_links.get(gpu_index, 0)
+                ))
 
             except (ValueError, IndexError):
                 continue
 
         return topologies
 
-    def _get_gpu_numa_node(self, hostname: str, pci_address: str) -> int:
-        """获取GPU的NUMA节点"""
+    def _read_numa_node(self, hostname: str, pci_address: str) -> int:
+        """读 PCI 设备所在的 NUMA 节点，读不到返回 -1"""
         numa_result = self._execute(
             hostname,
             f"cat /sys/bus/pci/devices/{pci_address}/numa_node 2>/dev/null || echo -1"
@@ -123,91 +130,110 @@ class GPUTopologyChecker:
                 return -1
         return -1
 
-    def _get_connected_rdma(self, hostname: str, gpu_pci: str, gpu_numa: int) -> List[str]:
-        """
-        获取与GPU连接的RDMA设备
+    def _get_rdma_numa_map(self, hostname: str) -> Dict[str, int]:
+        """取节点上全部 RDMA 设备的 NUMA 归属：{设备名: NUMA 节点}，读不到为 -1"""
+        numa_map: Dict[str, int] = {}
 
-        基于NUMA亲和性判断GPU和RDMA设备的连接关系
-        """
-        connected = []
-
-        # 获取所有RDMA设备
         rdma_result = self._execute(
             hostname,
             "ls -1 /sys/class/infiniband/ 2>/dev/null || true"
         )
 
         if not rdma_result.get("success"):
-            return connected
+            return numa_map
 
         rdma_devices = rdma_result.get("stdout", "").strip().split("\n")
         rdma_devices = [d.strip() for d in rdma_devices if d.strip()]
 
         for rdma_name in rdma_devices:
-            # 获取RDMA设备的PCI地址
             pci_result = self._execute(
                 hostname,
                 f"readlink -f /sys/class/infiniband/{rdma_name}/device 2>/dev/null | xargs basename 2>/dev/null || true"
             )
 
-            if not pci_result.get("success"):
-                continue
+            rdma_pci = pci_result.get("stdout", "").strip() if pci_result.get("success") else ""
+            numa_map[rdma_name] = self._read_numa_node(hostname, rdma_pci) if rdma_pci else -1
 
-            rdma_pci = pci_result.get("stdout", "").strip()
-            if not rdma_pci:
-                continue
+        return numa_map
 
-            # 获取RDMA设备的NUMA节点
-            numa_result = self._execute(
-                hostname,
-                f"cat /sys/bus/pci/devices/{rdma_pci}/numa_node 2>/dev/null || echo -1"
-            )
+    def _get_nvlink_info(self, hostname: str) -> Tuple[Dict[int, List[int]], Dict[int, int]]:
+        """
+        取节点上 GPU 之间的 NVLink 关系
 
-            if numa_result.get("success"):
-                try:
-                    rdma_numa = int(numa_result.get("stdout", "-1").strip())
-                    # 如果NUMA节点相同且有效，则认为连接
-                    if gpu_numa >= 0 and rdma_numa >= 0 and gpu_numa == rdma_numa:
-                        connected.append(rdma_name)
-                except ValueError:
-                    pass
+        Returns:
+            (GPU编号 → NVLink 直连的对端 GPU 列表, GPU编号 → 激活的 NVLink 链路条数)
 
-        return connected
-
-    def _get_nvlink_connections(self, hostname: str, gpu_index: int) -> List[int]:
-        """获取NVLink连接的GPU索引"""
-        connections = []
-
-        # 使用nvidia-smi获取NVLink状态
-        nvlink_result = self._execute(
-            hostname,
-            f"nvidia-smi nvlink --status -i {gpu_index} 2>/dev/null || true"
+        对端关系来自 nvidia-smi topo -m 的矩阵（单元格 NV# 表示两块 GPU 之间有 NVLink），
+        每个节点一条命令。旧实现逐卡跑 nvlink --status 再匹配 "to GPU N"，而该命令的输出是
+        "Link N: 26.562 GB/s"，不带对端，从来没有匹配成功过。矩阵里读不出任何 NVLink 时，
+        再用 nvlink --status 统计每块 GPU 激活的链路数，作为"有没有 NVLink"的兜底。
+        """
+        peers = self._parse_nvlink_matrix(
+            self._execute(hostname, "nvidia-smi topo -m 2>/dev/null || true")
         )
 
-        if not nvlink_result.get("success"):
-            return connections
+        active_links: Dict[int, int] = {}
+        if not any(peers.values()):
+            active_links = self._parse_nvlink_status(
+                self._execute(hostname, "nvidia-smi nvlink --status 2>/dev/null || true")
+            )
 
-        output = nvlink_result.get("stdout", "")
+        return peers, active_links
 
-        # 解析NVLink连接
-        # 典型格式: GPU 0: NVIDIA A100-SXM4-80GB (UUID: ...)
-        #          Link 0: 25 GB/s to GPU 1
-        pattern = re.compile(r'Link\s+\d+:\s+\d+\s+GB/s\s+to\s+GPU\s+(\d+)', re.IGNORECASE)
+    @staticmethod
+    def _parse_nvlink_matrix(result: Dict[str, Any]) -> Dict[int, List[int]]:
+        """解析 nvidia-smi topo -m：{GPU编号: NVLink 直连的对端 GPU 列表}"""
+        peers: Dict[int, List[int]] = {}
+        if not result.get("success"):
+            return peers
 
-        for match in pattern.finditer(output):
-            try:
-                connected_gpu = int(match.group(1))
-                if connected_gpu not in connections:
-                    connections.append(connected_gpu)
-            except ValueError:
+        lines = [_ANSI_RE.sub("", line) for line in (result.get("stdout") or "").splitlines()]
+        header = next((line for line in lines if re.search(r"\bGPU0\b", line)), None)
+        if header is None:
+            return peers
+
+        # 表头除 GPU 列外还有 NIC 列和 CPU/NUMA Affinity 列，只按位置取 GPU 列
+        gpu_columns = [(i, int(m.group(1))) for i, cell in enumerate(header.split())
+                       if (m := re.fullmatch(r"GPU(\d+)", cell))]
+
+        for line in lines:
+            m = re.match(r"GPU(\d+)\s", line)
+            if not m:
                 continue
+            cells = line.split()
+            # 数据行首格是行名，所以表头第 i 列对应数据行第 i+1 格
+            peers[int(m.group(1))] = [
+                peer for i, peer in gpu_columns
+                if i + 1 < len(cells) and cells[i + 1].upper().startswith("NV")
+            ]
 
-        return connections
+        return peers
+
+    @staticmethod
+    def _parse_nvlink_status(result: Dict[str, Any]) -> Dict[int, int]:
+        """解析 nvidia-smi nvlink --status：{GPU编号: 激活的链路条数}
+
+        未激活的链路印的是 <inactive>，不计入
+        """
+        counts: Dict[int, int] = {}
+        if not result.get("success"):
+            return counts
+
+        current = None
+        for line in (result.get("stdout") or "").splitlines():
+            m = re.match(r"\s*GPU\s+(\d+):", line)
+            if m:
+                current = int(m.group(1))
+                counts.setdefault(current, 0)
+            elif current is not None and re.search(r"Link\s+\d+:\s*[\d.]+\s*GB/s", line):
+                counts[current] += 1
+
+        return counts
 
     def _check_numa_consistency(
         self,
         topologies: List[GPUTopologyInfo]
-    ) -> tuple[bool, List[str]]:
+    ) -> Tuple[bool, List[str]]:
         """
         检查NUMA一致性
 
@@ -283,12 +309,14 @@ class GPUTopologyChecker:
                         f"但GPU{connected_idx}没有连接到GPU{t.gpu_index}"
                     )
 
-        # 检查是否所有GPU都有NVLink连接（多GPU系统）
+        # 检查是否所有GPU都有NVLink连接（多GPU系统）。
+        # 只有"部分 GPU 没有"才算问题；整机都没有是 PCIe 卡机型的正常形态，不告警
         gpus_without_nvlink = [
-            t for t in topologies if not t.nvlink_connections
+            t for t in topologies
+            if not t.nvlink_connections and t.nvlink_active_links == 0
         ]
 
-        if gpus_without_nvlink and len(topologies) > 1:
+        if gpus_without_nvlink and len(gpus_without_nvlink) < len(topologies):
             gpu_names = [f"GPU{t.gpu_index}" for t in gpus_without_nvlink]
             issues.append(f"以下GPU没有NVLink连接: {', '.join(gpu_names)}")
 

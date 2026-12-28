@@ -9,6 +9,7 @@ import os
 from typing import Dict, List, Optional, Tuple
 from pathlib import Path
 from src.steps.base import BaseStep, StepResult, StepStatus
+from src.utils import bench_parsers as bench
 
 
 class NCCLSingleNodeTest(BaseStep):
@@ -20,10 +21,12 @@ class NCCLSingleNodeTest(BaseStep):
     requires_sudo = True
     supports_batch = True
     timeout = 1800  # 30分钟（包含编译时间）
+    skip_if_configured = False  # 测试步骤: 始终运行, 不因测试工具已存在而跳过
 
-    # 测试项目
-    # TEST_ITEMS = ['all_reduce_perf', 'all_gather_perf', 'alltoall_perf']
-    TEST_ITEMS = ['all_reduce_perf' ]
+    # DEFAULT_TEST_ITEMS = ['all_reduce_perf', 'all_gather_perf', 'alltoall_perf', 'reduce_scatter_perf']
+    DEFAULT_TEST_ITEMS = ['all_reduce_perf', 'alltoall_perf']
+    # DEFAULT_TEST_ALGOS = ['default', 'Ring']
+    DEFAULT_TEST_ALGOS = ['default']
 
 
     def _get_test_config(self):
@@ -59,6 +62,11 @@ class NCCLSingleNodeTest(BaseStep):
         if config:
             return config.log_dir
         return "/opt/gpu-test/logs"
+
+    def _test_list(self, key: str, default: List[str]) -> List[str]:
+        """test_packages 里的清单类配置，没配置就用默认清单"""
+        value = getattr(self._get_test_config(), key, None) if self._get_test_config() else None
+        return list(value) if value else list(default)
 
     def _get_nccl_test_size(self) -> str:
         """获取NCCL测试数据大小"""
@@ -122,6 +130,7 @@ class NCCLSingleNodeTest(BaseStep):
         """获取GPU计算能力"""
         cap_cmd = "nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1"
         cap_result = self.execute_on_host(host, cap_cmd)
+        self._assert_connected(host, cap_result)
         if cap_result.get("success"):
             cap_str = cap_result.get("stdout", "").strip().replace(".", "")
             return int(cap_str) if cap_str.isdigit() else None
@@ -131,6 +140,7 @@ class NCCLSingleNodeTest(BaseStep):
         """获取GPU数量"""
         count_cmd = "nvidia-smi --query-gpu=count --format=csv,noheader 2>/dev/null | head -1"
         result = self.execute_on_host(host, count_cmd)
+        self._assert_connected(host, result)
         if result.get("success"):
             stdout = result.get("stdout", "0").strip()
             if stdout and stdout.isdigit():
@@ -140,7 +150,7 @@ class NCCLSingleNodeTest(BaseStep):
     def _upload_and_unzip(self, host: str, local_path: str, toolkit_dir: str, zip_name: str) -> bool:
         """上传并解压工具包到共享工具目录"""
         # 创建目录
-        self.execute_on_host(host, f"mkdir -p {toolkit_dir}")
+        self._ensure_remote_dirs(host, toolkit_dir)
 
         # 检查是否已存在
         check_cmd = f"test -d {toolkit_dir}/{zip_name.replace('.zip', '')} && echo 'exists' || echo 'not_exists'"
@@ -182,7 +192,7 @@ class NCCLSingleNodeTest(BaseStep):
         cuda_home = self._get_cuda_home(host)
 
         # 创建目标目录和日志目录
-        self.execute_on_host(host, f"mkdir -p {nccl_dir} {log_dir}")
+        self._ensure_remote_dirs(host, nccl_dir, log_dir)
 
         # 检查源码是否在共享工具目录
         src_dir = f"{toolkit_dir}/nccl-master"
@@ -333,7 +343,7 @@ class NCCLSingleNodeTest(BaseStep):
             self.logger.info(f"[{host}] GPU数量: {gpu_count}, 开始运行NCCL测试...")
 
             # 创建结果目录
-            self.execute_on_host(host, f"mkdir -p {result_dir}")
+            self._ensure_remote_dirs(host, result_dir)
 
             # 获取hostname
             hostname_result = self.execute_on_host(host, "hostname")
@@ -351,21 +361,32 @@ class NCCLSingleNodeTest(BaseStep):
             if not user_specified and compute_cap and (compute_cap == 120 or compute_cap == 89):
                 test_total = "2G"
 
+            # 每个原语先按 NCCL 自己选的算法跑一遍，再固定用 Ring 跑一遍（Ring 的结果最稳定，便于横向对比）
             test_results = {}
-            for test_item in self.TEST_ITEMS:
-                self.logger.info(f"[{host}] 运行 {test_item} 测试...")
-                test_cmd = f"{env_cmd} && {toolkit_dir}/nccl-tests-master/build/{test_item} -b 8 -e {test_total} -f 2 -g {gpu_count} > {result_dir}/{test_item}_{hostname}.log 2>&1"
-                test_result = self.execute_on_host(host, test_cmd, timeout=300)
+            for test_item in self._test_list("nccl_test_items", self.DEFAULT_TEST_ITEMS):
+                for algo in self._test_list("nccl_test_algos", self.DEFAULT_TEST_ALGOS):
+                    label = test_item if algo == "default" else f"{test_item}_{algo.lower()}"
+                    log_file = f"{result_dir}/{label}_{hostname}.log"
+                    algo_env = "" if algo == "default" else f"NCCL_ALGO={algo} "
+                    self.logger.info(f"[{host}] 运行 {test_item}（算法: {algo}）...")
+                    test_cmd = (f"{env_cmd} && {algo_env}{toolkit_dir}/nccl-tests-master/build/{test_item} "
+                                f"-b 8 -e {test_total} -f 2 -g {gpu_count} > {log_file} 2>&1")
+                    test_result = self.execute_on_host(host, test_cmd, timeout=900)
+                    self._assert_connected(host, test_result)
 
-                if test_result.get("success"):
-                    read_cmd = f"tail -20 {result_dir}/{test_item}_{hostname}.log"
-                    summary_result = self.execute_on_host(host, read_cmd)
-                    summary = summary_result.get("stdout", "")
-                    self.logger.info(f"[{host}] {test_item} 测试完成")
-                    test_results[test_item] = {"success": True, "summary": summary}
-                else:
-                    self.logger.error(f"[{host}] {test_item} 测试失败")
-                    test_results[test_item] = {"success": False}
+                    parsed = bench.parse_nccl_tests_log(self._read_remote_file(host, log_file))
+                    # 程序正常退出且结果表完整才算有结果；没有结果的原语不能算通过
+                    ok = bool(test_result.get("success")) and bool(parsed.get("valid"))
+                    if ok:
+                        self.logger.info(f"[{host}] {label} 完成")
+                        for section, metrics in parsed["sections"].items():
+                            self.logger.info(f"[{host}]   {bench.nccl_metrics_line(section, metrics)}")
+                    else:
+                        self.logger.error(f"[{host}] {label} 没有得到有效结果")
+                        for line in parsed.get("errors", [])[:5]:
+                            self.logger.error(f"[{host}]   {line}")
+                    test_results[label] = {"success": ok, "log_file": log_file,
+                                           "avg_busbw": parsed.get("avg_busbw"), "sections": parsed.get("sections")}
 
             return host, {"success": all(r.get("success") for r in test_results.values()),
                           "gpu_count": gpu_count, "tests": test_results}

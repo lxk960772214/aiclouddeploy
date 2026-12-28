@@ -287,6 +287,7 @@ class FinalVerification(BaseStep):
             "17": "时区设置",
             "18": "禁用IPv6",
             "19": "vmcore和休眠",
+            "35": "Kdump崩溃转储",
             "20": "Mellanox驱动",
             "21": "禁用nouveau",
             "22": "NVIDIA驱动",
@@ -329,6 +330,7 @@ class FinalVerification(BaseStep):
             host_results = {}
             all_configured = True
             some_configured = False
+            waiting_reboot = []
 
             for host in hosts:
                 try:
@@ -341,6 +343,9 @@ class FinalVerification(BaseStep):
                     else:
                         all_configured = False
                         check_item.details[host] = reason
+                        # 配置都已写入、只差一次重启的节点：记成"等待重启"，下面单独汇总
+                        if getattr(step_instance, "waiting_for_reboot", None) and step_instance.waiting_for_reboot(host):
+                            waiting_reboot.append(host)
                 except Exception as e:
                     host_results[host] = CheckStatus.UNKNOWN
                     check_item.host_results[host] = CheckStatus.UNKNOWN
@@ -350,6 +355,13 @@ class FinalVerification(BaseStep):
             if all_configured:
                 check_item.status = CheckStatus.PASS
                 check_item.message = "所有节点已配置"
+            elif len(waiting_reboot) == len(hosts):
+                check_item.status = CheckStatus.WARNING
+                check_item.message = "已配置，等待重启后生效"
+            elif waiting_reboot:
+                not_configured = sum(1 for status in check_item.host_results.values() if status != CheckStatus.PASS)
+                check_item.status = CheckStatus.FAIL
+                check_item.message = f"等待重启后生效 {len(waiting_reboot)} 台，未配置 {not_configured - len(waiting_reboot)} 台"
             elif some_configured:
                 check_item.status = CheckStatus.WARNING
                 check_item.message = f"部分节点未配置"
@@ -371,7 +383,7 @@ class FinalVerification(BaseStep):
             "05": "sudo -n true 2>/dev/null && echo 'ok' || echo 'fail'",  # sudo免密
             "06": "mountpoint -q /ssd 2>/dev/null && echo 'ok' || echo 'fail'",  # 数据盘
             "09": f"grep -q $(hostname) /etc/hosts && echo 'ok' || echo 'fail'",  # hosts
-            "11": "test -s ~/.ssh/authorized_keys && test -f ~/.ssh/id_rsa && echo 'configured' || echo 'not_configured'",  # SSH免密
+            "11": "test -s ~/.ssh/authorized_keys && { test -f ~/.ssh/id_ed25519 || test -f ~/.ssh/id_rsa || test -f ~/.ssh/id_ecdsa; } && echo 'configured' || echo 'not_configured'",  # SSH免密（密钥名跟随类型）
             "12": "cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo 'unknown'",  # CPU模式
             "13": "ulimit -n",  # 文件描述符
             "16": "grep 'GRUB_DEFAULT' /etc/default/grub | grep -q 'Advanced options' && echo 'locked' || echo 'not_locked'",  # 内核锁定

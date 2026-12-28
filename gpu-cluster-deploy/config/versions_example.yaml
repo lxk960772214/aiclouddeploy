@@ -88,6 +88,14 @@ kernel:
     lock_version: true      # 是否锁定当前内核版本
     update_grub: true       # 是否更新GRUB固定启动版本
 
+# Kdump 崩溃转储（step 35）：内核崩溃后把内存转储成 vmcore，节点用 GRUB 启动
+kdump:
+  enabled: true             # false = 不安装、不配置
+  # 开机时给抓取内核预留的内存。auto = 按物理内存分档（64 GB 以上 2G，其余见 config/README.md）；
+  # 也可以直接写单个大小，如 "4G"。改动后要重启节点才生效
+  crashkernel: "auto"
+  crash_dir: "/var/crash"   # vmcore 的存放目录（节点上的绝对路径）
+
 # APT换源配置
 apt_mirror:
   enabled: true             # 是否启用APT换源
@@ -108,31 +116,39 @@ test_packages:
   packages_dir: "packages"
 
   # 各测试工具包路径（相对于 packages_dir，或绝对路径）
-  cublas_bench: "cublasMatmulBench"       # CUBLAS矩阵乘法基准测试
+  cublas_bench: "cublasMatmulBench_cu12"   # cuBLAS 矩阵乘基准测试：按 CUDA 12 编译的预编译程序
+  cublas_bench_cuda13: "cublasMatmulBench_cu13"   # 同一个程序按 CUDA 13 编译的版本；步骤 40 按节点上的 CUDA 版本选用
+  # cublas_warmup: 20                     # 正式计时前每个精度预热多少次（只对支持 -W 的新程序生效）
+  # 兜底用：控制机上没有对应 CUDA 版本的程序、只能在 CUDA 13 的节点上运行 cu12 版本时，
+  # 程序缺 libcublasLt.so.12 等库。这个压缩包里是 CUDA 12 的运行库，步骤 40 会把它解压到节点的
+  # toolkit_dir/cuda12_compat 并在运行时加入库路径（新驱动可以直接运行 CUDA 12 的程序）
+  # 来源：公司镜像 benchmark-tool/cuda12_compat/cuda12_compat-libs.tar.gz（约 676 MB，md5 08436a7d52a941828d3d84a3ccd1d0c3）
+  # cublas_cuda12_compat: "cuda12_compat-libs.tar.gz"
   gpu_burn: "gpu-burn-master.zip"          # GPU压力测试
   nccl: "nccl-master.zip"                 # NCCL源码包（编译NCCL库用），和上面的nccl是独立的，会检测toolkit_dir下有没有编译好的NCCL库，没有的话会编译
   nccl_tests: "nccl-tests-master.zip"      # NCCL通信性能测试
   openmpi: "openmpi-4.1.8.tar.gz"         # OpenMPI（多机NCCL测试需要）
 
-  # 本地编译目录（避免NFS共享时多节点编译冲突）
+  # 测试工作目录（节点侧路径，存放编译、工具、结果等），换集群只改这一行
   # 支持相对路径（基于项目根目录 gpu-cluster-deploy/），或绝对路径
+  work_dir: "/ssd/nfs/gpu-test"
+
+  # 本地编译目录（避免NFS共享时多节点编译冲突）
+  # 下方目录均可通过 ${work_dir} 引用工作目录（加载配置时展开）；
+  # 也支持相对路径（基于项目根目录 gpu-cluster-deploy/），或绝对路径
   # 相对路径示例: "test_run/build" → /path/to/gpu-cluster-deploy/test_run/build
-  # 绝对路径示例: "/tmp/gpu-test-build" 或 "/ssd/nfs/gpu-test-build"
-  build_dir: "test_run/build"
+  # 绝对路径示例: "/tmp/gpu-test-build"
+  # 引用了 test_packages 中未配置的 ${xxx} 会在加载配置时报错，不会连机器执行
+  build_dir: "${work_dir}/build"
 
   # 共享工具目录（可放在NFS上供所有节点使用）
-  # 支持相对路径（基于项目根目录 gpu-cluster-deploy/），或绝对路径
-  # 相对路径示例: "test_run/toolkit" → /path/to/gpu-cluster-deploy/test_run/toolkit
-  # 绝对路径示例: "/ssd/nfs/gpu-test/toolkit" (NFS共享目录)
-  toolkit_dir: "test_run/toolkit"
+  toolkit_dir: "${work_dir}/toolkit"
 
   # 测试结果目录
-  # 支持相对路径（基于项目根目录 gpu-cluster-deploy/），或绝对路径
-  result_dir: "test_run/result"
+  result_dir: "${work_dir}/result"
 
   # 编译日志目录
-  # 支持相对路径（基于项目根目录 gpu-cluster-deploy/），或绝对路径
-  log_dir: "test_run/logs"
+  log_dir: "${work_dir}/logs"
 
   # GPU Burn 测试时长（秒）
   gpuburn_duration: 600
@@ -154,3 +170,44 @@ test_packages:
   # 编译角色名称（当compile_strategy=role_based时生效）
   # 节点需要在roles中添加此角色才会参与编译
   compile_role: "test_compile"
+
+  # ---- 各项测试的参数（不写就用默认值，判定口径同 aicloud-platform）----
+  # STREAM 内存带宽（step 46）：源码包，默认在 packages/ 下
+  # stream: "STREAM-master.zip"
+  # 每个数组的元素个数，必须远大于 CPU 三级缓存，否则结果虚高
+  # stream_array_size: 100000000
+  # dmidecode 读不到内存通道时按机型填写有效通道数（例：2 路、每路 8 通道写 16）
+  # stream_channels: 16
+  # stream_mtps: 4400                      # 内存运行频率（MT/s），不填则自动读取
+  # stream_triad_gbs_min: 500              # Triad 验收值（GB/s）；不填则按理论带宽利用率判定
+
+  # cuBLAS（step 40）：各精度的迭代次数
+  # cublas_t: 200                          # 默认
+  # cublas_t_ddd: 5                        # FP64
+  # cublas_t_sss: 10                       # FP32
+
+  # NCCL（step 41 单机 / step 45 多节点）：要测的原语和算法
+  # step 41 默认只测 all_reduce 和 alltoall，各按默认算法跑一遍；下面两行是扩到四个原语并加跑 Ring 的写法
+  # nccl_test_items: [all_reduce_perf, all_gather_perf, alltoall_perf, reduce_scatter_perf]
+  # nccl_test_algos: [default, Ring]       # 每个原语按哪些算法各跑一遍
+  # nccl_multi_test_items: [all_reduce_perf, all_gather_perf, alltoall_perf, reduce_scatter_perf]
+
+  # GPU Burn（step 44）：默认只测 Tensor Core；三档都测写下面这行
+  # （dp 双精度 / sp 单精度 / tc Tensor Core；也可以不改配置，运行时加 --gpuburn-modes）
+  # gpuburn_modes: [dp, sp, tc]
+  # gpuburn_temp_warn_c: 88                # 最高温度超过它给出散热提示
+  # gpuburn_temp_max_c: 90                 # 最高温度达到或超过它判失败
+
+# sysbench（step 43）：每个线程档位的运行秒数
+# sysbench_time: 30
+
+# 性能测试报告（step 47）的口径（也可以不改配置，运行时加 --report-audience customer）
+# internal = 内部口径，对照理论值和验收线（默认）
+# customer = 客户口径，每项只列实测值和结论，结论由实测值与参照数据的差距得出（目前只支持 A100）
+# report_audience: customer
+# 客户口径的参照数据。不写时用工具里记录的 A100 参照数据（2026-12-23 的 02、23 两个节点，见 src/report/customer.py），
+# 只测一台节点也能出报告。要换成别的（例如被测机器的机型与 02、23 不同），写以前测试留下的采集目录或 bundle_*.tar.gz，
+# 可以写多个，每一项取其中各节点的最佳值
+# report_baseline:
+#   - report/bundle_xxx.tar.gz
+#   - report/bundle_yyy.tar.gz

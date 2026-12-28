@@ -73,6 +73,7 @@ groups:
       - timezone-setup
       - disable-ipv6
       - vmcore-hibernate
+      - kdump
     parallel: false
     stop_on_failure: true
 
@@ -289,6 +290,15 @@ modules:
     depends_on:
       - disable-autoupdate
     timeout: 180
+
+  - name: kdump
+    module_class: step_35
+    category: system
+    enabled: true
+    config: {}
+    depends_on:
+      - vmcore-hibernate
+    timeout: 900
 
   # Phase 6: Network Drivers
   - name: mellanox-driver

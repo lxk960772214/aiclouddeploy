@@ -183,6 +183,16 @@ for pid in $(pgrep -f fabricmanager || true); do [ "$pid" != "$$" ] && kill -9 "
 systemctl stop nvidia-persistenced || true
 systemctl stop nvidia-fabricmanager || true
 
+# 1.5 杀掉占用 /dev/nvidia* 设备的进程（训练任务、DCGM、监控等）
+# 不杀的话 rmmod nvidia 会报 "Module nvidia is in use"，卸载不干净。
+# 注意：这会终止所有正在使用 GPU 的业务进程——卸载驱动本来就要求业务先停。
+# fuser 不用 -f 模式，无 pgrep 的"脚本自杀"问题；杀完立即 rmmod，
+# k8s 场景下 device-plugin pod 被杀后会被重建重新占用设备，中间不能有长等待。
+if command -v fuser >/dev/null 2>&1; then
+    fuser -k /dev/nvidia* 2>/dev/null || true
+    sleep 3
+fi
+
 # 2. 卸载内核模块（按依赖顺序反向卸载）
 # rmmod 直接对内核中已加载的模块操作；modprobe -r 依赖 /lib/modules
 # 下的模块文件，文件已被清理时会对"明明 lsmod 还在的模块"报 not found

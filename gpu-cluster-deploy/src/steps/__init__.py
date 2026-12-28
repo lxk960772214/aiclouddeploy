@@ -44,6 +44,7 @@ STEP_METADATA = {
     "step_0d": {"category": StepCategory.SECURITY, "tags": ["ssh", "keys", "auth"]},
     "step_0e": {"category": StepCategory.SECURITY, "tags": ["ssh", "password", "auth", "security"]},
     "step_0f": {"category": StepCategory.NETWORK, "tags": ["dns", "resolved", "network"]},
+    "step_0g": {"category": StepCategory.NETWORK, "tags": ["proxy", "apt", "network"]},
     "step_12": {"category": StepCategory.SYSTEM, "tags": ["cpu", "performance"]},
     "step_13": {"category": StepCategory.SYSTEM, "tags": ["limits", "ulimit"]},
     # Group D: System optimization
@@ -52,6 +53,7 @@ STEP_METADATA = {
     "step_17": {"category": StepCategory.SYSTEM, "tags": ["timezone", "time"]},
     "step_18": {"category": StepCategory.NETWORK, "tags": ["ipv6", "network"]},
     "step_19": {"category": StepCategory.SYSTEM, "tags": ["vmcore", "crash"]},
+    "step_35": {"category": StepCategory.SYSTEM, "tags": ["kdump", "vmcore", "crash"]},
     # Group E: Network drivers
     "step_20": {"category": StepCategory.NETWORK, "tags": ["rdma", "mlnx", "ofed"]},
     "step_21": {"category": StepCategory.GPU, "tags": ["nvidia", "nouveau", "driver"]},
@@ -80,6 +82,8 @@ STEP_METADATA = {
     "step_43": {"category": StepCategory.SYSTEM, "tags": ["sysbench", "cpu", "performance"]},
     "step_44": {"category": StepCategory.GPU, "tags": ["gpu-burn", "stability", "performance"]},
     "step_45": {"category": StepCategory.GPU, "tags": ["nccl", "multi-node", "mpi", "communication"]},
+    "step_46": {"category": StepCategory.SYSTEM, "tags": ["stream", "cpu", "memory", "performance"]},
+    "step_47": {"category": StepCategory.SYSTEM, "tags": ["report", "performance", "summary"]},
 }
 
 
@@ -113,6 +117,7 @@ from .step_10_create_user import CreateUser
 from .step_0d_ssh_key import SSHKeySetup
 from .step_0e_disable_password_auth import DisablePasswordAuth
 from .step_0f_dns_config import DNSConfig
+from .step_0g_node_proxy import NodeProxySetup
 from .step_12_cpu_performance import CPUPerformance
 from .step_13_file_limits import FileLimits
 
@@ -122,6 +127,7 @@ from .step_16_lock_kernel import LockKernel
 from .step_17_timezone import TimezoneSetup
 from .step_18_disable_ipv6 import DisableIPv6
 from .step_19_vmcore_hibernate import VmcoreHibernate
+from .step_35_kdump import KdumpSetup
 
 # Group E: 网络驱动
 from .step_20_mlnx_ofed import MellanoxDriver
@@ -160,6 +166,8 @@ from .step_42_nccl_cardpair import NCCLCardPairTest
 from .step_43_sysbench import SysbenchCPUTest
 from .step_44_gpuburn import GPUBurnTest
 from .step_45_nccl_multinode import NCCLMultiNodeTest
+from .step_46_stream import StreamMemoryTest
+from .step_47_report import PerfReport
 
 
 # 所有步骤类 - 按依赖顺序排列
@@ -171,10 +179,12 @@ ALL_STEPS = [
     # Phase 0: 设备检查（使用登录用户）
     Step0DeviceCheck,       # step_00: 设备一致性检查
     NetworkCheckStep,       # step_0b: 网络连通性检查
+    NetworkRDMATest,        # step_0c: RDMA网络测试（会跑 ib_write_bw，只响应显式 --step 0c，不在任何 phase 里）
     # Phase 1: 初始化配置（SSH免密优先，为后续pdsh批量执行做准备）
     SSHKeySetup,            # step_0d: 配置SSH免密（使用登录用户）
     DisablePasswordAuth,    # step_0e: 禁止SSH密码登录
     DNSConfig,              # step_0f: 配置DNS服务器
+    NodeProxySetup,         # step_0g: 配置节点联网代理（node_proxy 未配置时自动跳过）
     HostnameHosts,          # step_09: 配置hosts（使用部署用户免密）
     # --- SSH免密和hosts完成后切换到pdsh模式 ---
     InstallDependencies,    # step_01: 安装依赖（pdsh模式）
@@ -193,6 +203,7 @@ ALL_STEPS = [
     TimezoneSetup,
     DisableIPv6,
     VmcoreHibernate,
+    KdumpSetup,             # step_35: 配置 Kdump 崩溃转储（crashkernel 重启后生效）
     # Phase 4: 用户和权限配置
     CreateUser,
     CPUPerformance,
@@ -220,6 +231,8 @@ ALL_STEPS = [
     SysbenchCPUTest,        # step_43: Sysbench CPU测试
     GPUBurnTest,            # step_44: GPU Burn稳定性测试
     NCCLMultiNodeTest,      # step_45: NCCL多节点测试
+    StreamMemoryTest,       # step_46: STREAM内存带宽测试
+    PerfReport,             # step_47: 性能测试报告
 ]
 
 # 步骤ID到类的映射
@@ -242,7 +255,7 @@ __all__ = [
     # Group C
     'CreateUser', 'SSHKeySetup', 'DisablePasswordAuth', 'DNSConfig', 'CPUPerformance', 'FileLimits',
     # Group D
-    'DisableAutoUpdate', 'LockKernel', 'TimezoneSetup', 'DisableIPv6', 'VmcoreHibernate',
+    'DisableAutoUpdate', 'LockKernel', 'TimezoneSetup', 'DisableIPv6', 'VmcoreHibernate', 'KdumpSetup',
     # Group E
     'MellanoxDriver', 'DisableNouveau', 'NVIDIADriver', 'FabricManager',
     # Group F
@@ -252,5 +265,5 @@ __all__ = [
     # Final verification
     'FinalVerification',
     # Performance tests
-    'CUBLASBenchmark', 'NCCLSingleNodeTest', 'NCCLCardPairTest', 'SysbenchCPUTest', 'GPUBurnTest', 'NCCLMultiNodeTest',
+    'CUBLASBenchmark', 'NCCLSingleNodeTest', 'NCCLCardPairTest', 'SysbenchCPUTest', 'GPUBurnTest', 'NCCLMultiNodeTest', 'StreamMemoryTest', 'PerfReport',
 ]

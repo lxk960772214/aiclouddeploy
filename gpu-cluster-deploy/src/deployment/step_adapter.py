@@ -7,6 +7,7 @@ allowing legacy steps to work with the new modular framework.
 
 from typing import Any, Dict, List, Optional, Type
 import logging
+import re
 
 from src.deployment.core import DeployModule, ModuleCategory, ModuleMetadata, ModuleResult
 from src.steps.base import BaseStep, StepStatus
@@ -38,6 +39,7 @@ STEP_CATEGORY_MAP = {
     "step_17": ModuleCategory.SYSTEM,
     "step_18": ModuleCategory.NETWORK,
     "step_19": ModuleCategory.SYSTEM,
+    "step_35": ModuleCategory.SYSTEM,
     # Group E: Network drivers
     "step_20": ModuleCategory.NETWORK,
     "step_21": ModuleCategory.GPU,
@@ -53,15 +55,44 @@ STEP_CATEGORY_MAP = {
     "step_29": ModuleCategory.SYSTEM,
     "step_30": ModuleCategory.SYSTEM,
     "step_34": ModuleCategory.STORAGE,
+    # 0 系列预检查步骤（与 src/steps/__init__.py 的 STEP_METADATA 保持一致；
+    # 不单列的话会被下面的 "step_0" 前缀兜底归成 SYSTEM）
+    "step_0b": ModuleCategory.NETWORK,
+    "step_0c": ModuleCategory.NETWORK,
+    "step_0e": ModuleCategory.SECURITY,
+    "step_0f": ModuleCategory.NETWORK,
+    "step_0g": ModuleCategory.NETWORK,
     # Device check
     "step_0": ModuleCategory.SYSTEM,
+    # CPU 内存带宽测试
+    "step_46": ModuleCategory.SYSTEM,
+    # 性能测试报告
+    "step_47": ModuleCategory.SYSTEM,
 }
+
+
+def normalize_step_id(step_id: str) -> str:
+    """把 BaseStep.step_id 归一成映射表的键格式
+
+    真实步骤 ID 带前导零、没有 step_ 前缀（"06"、"0b"、"26"），
+    映射表的键是 "step_6"、"step_0b"、"step_26"；对不上时所有步骤都会落到 CUSTOM
+    """
+    # 不用 str.removeprefix（Python 3.9+），项目要求 3.8+
+    body = step_id[len("step_"):] if step_id.startswith("step_") else step_id
+    match = re.fullmatch(r"0*(\d+)([a-z]*)", body)
+    return f"step_{int(match.group(1))}{match.group(2)}" if match else step_id
 
 
 def get_step_category(step_id: str) -> ModuleCategory:
     """Get the category for a step based on its ID."""
+    step_id = normalize_step_id(step_id)
+    # 先按完整 ID 匹配：只用 startswith 时 "step_2" 会先于 "step_20" 命中，
+    # 把 step_10、step_18、step_20~28、step_34 全部归成 SYSTEM
+    if step_id in STEP_CATEGORY_MAP:
+        return STEP_CATEGORY_MAP[step_id]
     for prefix, category in STEP_CATEGORY_MAP.items():
-        if step_id.startswith(prefix):
+        # 前缀后面必须紧跟非数字（如 step_6_disk_mount），"step_2" 不能匹配 "step_20"
+        if step_id.startswith(prefix) and not step_id[len(prefix):len(prefix) + 1].isdigit():
             return category
     return ModuleCategory.CUSTOM
 

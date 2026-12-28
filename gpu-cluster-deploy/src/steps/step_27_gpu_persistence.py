@@ -23,6 +23,7 @@ Wants=sysinit.target
 
 [Service]
 Type=oneshot
+RemainAfterExit=yes
 ExecStart=/usr/bin/nvidia-smi -pm 1
 User=root
 
@@ -51,9 +52,21 @@ EOF'''
         enable_cmd = "systemctl daemon-reload && systemctl enable nvidia-persistence-mode.service && systemctl start nvidia-persistence-mode.service"
         enable_result = self.execute_batch(hosts, enable_cmd, sudo=True)
 
-        # 3. 验证
-        verify_cmd = "systemctl is-active nvidia-persistence-mode.service && nvidia-smi -q | grep 'Persistence Mode' | head -1"
+        # 3. 验证（只看实际效果：nvidia-smi 的 Persistence Mode 状态）
+        # 不用 `systemctl is-active` 判断：Type=oneshot 服务 ExecStart 完成后即退出，
+        # is-active 返回 inactive（退出码3），会把已配置成功的节点误判为失败
+        verify_cmd = "nvidia-smi -q | grep 'Persistence Mode' | head -1"
         verify_result = self.execute_batch(hosts, verify_cmd, sudo=False)
+
+        verify_failed = [h for h, r in verify_result.results.items() if not r.success]
+        if verify_failed:
+            return StepResult(
+                step_id=self.step_id,
+                step_name=self.step_name,
+                status=StepStatus.FAILED,
+                message=f"持久模式验证失败（nvidia-smi 未见 Persistence Mode Enabled）: {verify_failed}",
+                host_results=verify_result.results
+            )
 
         return StepResult(
             step_id=self.step_id,

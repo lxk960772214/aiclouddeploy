@@ -12,6 +12,8 @@
 4. **每条坑只写约束，不写流水账**：一句话能说清的根因不要写成三段论。
 5. **修改原则清单是改任何代码前的 checklist**（见文末），新增原则需注明动机。
 
+分工：使用说明（怎么配置、怎么跑、有哪些步骤、怎么测试）写在各子目录的 README 里（`config/`、`src/steps/`、`src/network/`、`src/deployment/`、`tests/`）；本文档只写代码看不出来的约束，两边不要重复。
+
 诊断入口：**"部署报成功但实际没配置"** → 几乎必然是 `is_configured()` 误报 True，直接去该步骤的 `is_configured` 检查语义（是"目标状态已达成"还是"无需动作"，两者不能混）。真实案例见事故档案 2026-08-21。
 
 ## 陷阱速查索引
@@ -44,16 +46,57 @@
 | 节点 RDMA 名字对齐了，重启后又乱了 | `rdma dev set` 只写运行时，无持久化机制；且默认枚举跨机型不一致（同号不同 rail），开机后必须重新收敛 | RDMA 改名必须配 systemd oneshot 自愈脚本（每次按 IP 重新推导 rail），`is_configured` 命名+持久化双条件；见事故档案 2026-09-12 |
 | awk 匹配 rdma link 的设备名全落空 | `$2` 是 `mlx5_0/1`（含端口后缀），与 `mlx5_0/` 全等比较永假 | 提取设备名要么 `sub(/\/.*/,"")` 截断，要么用 `$2 ~ "^mlx5_N/"` 正则；见事故档案 2026-09-12 |
 | 无 `jumphost` 的 DIRECT 配置加载即退出，报"跳转服务器配置缺失" | `validate()` 沿用"必有跳板机"时代的强制校验，与运行模式约定脱节 | 校验项必须与受支持的运行模式对齐，模式性"缺失"（jumphost=None 即 DIRECT）不是配置错误 |
+| 配置显式写了 `private_key`（ed25519）却仍生成新 RSA 密钥对、装到节点 `id_rsa` | 源密钥逻辑只认跳板机 `~/.ssh/id_rsa.pub`，看不见就重新生成；显式配置的密钥字段无消费方（原则11）；pub/priv 异名拼成错配对 | 显式配置的密钥必须被消费（作为源密钥沿用）；节点密钥文件名跟随类型（ed25519→id_ed25519）；pub/priv 同名配对 |
+| [27] Persistence Mode 实际 Enabled，批量验证却计失败 | 验证用 `systemctl is-active x && nvidia-smi ...`：`Type=oneshot` 无 `RemainAfterExit` 的服务 ExecStart 完即退出，is-active 返回 inactive（退出码3）短路了 `&&`，真实检查没跑 | 目标状态验证看效果本身（nvidia-smi Persistence Mode），不拿服务 active 状态做代理；oneshot 常驻单元加 `RemainAfterExit=yes`；步骤的 verify 结果必须参与 StepResult 判定，不能无条件返回 SUCCESS |
+| [34] 改一行 exports 就 `systemctl restart nfs-server`，重启波及 NFS 服务器上其他工具外节点的存量挂载 | restart 会停再起守护进程，服务端进入宽限期，所有已挂载客户端（exports 里 10.100.0.0/16 等存量客户端）的 hard 挂载 IO 会卡住直到服务恢复 | exports 变更热加载即可：`exportfs -rav` 原子重读 /etc/exports，不中断已有挂载；restart 只留给服务未运行的场景（`is-active \|\| start`），enable 用 `is-enabled \|\|` 守卫 |
+| [16] `versions.yaml` 写了 `keep.lock_version: true`，内核却从未被锁定、重跑也一直跳过 | `KernelConfig.keep` 在 config_loader 里是 **dict**，代码用 `getattr(keep, 'lock_version', False)` 属性访问——dict 没有该属性，永远返回默认值 False，锁定逻辑整体变死代码 | dict 型配置必须用 `.get()` 读；带默认值的 getattr 会静默吞掉读不到的配置 |
+| [16] GRUB 锁的是 5.15.0-119、系统实际跑 5.15.0-187，`is_configured` 却报"已配置"，重跑也不修正 | 锁定版本与运行内核不一致时仍返回 True（"锁定配置已设置"），幂等跳过永不收敛；重启会回退旧内核，GPU/MLNX 模块是为运行内核编译的，有加载失败风险 | `is_configured` 校验"锁定版本 == uname -r"，不一致返回 False 让步骤重新锁定到当前运行内核 |
+| [04] openssh 升级后仍报"存在漏洞"且看不到失败原因 | 升级命令的 stderr/退出码被丢弃（只靠复检版本反推）；复检不取 `split('\n')[0]`，dpkg -l 多行输出（rc 残留包）时版本比较必失败；MIN_SAFE_VERSION 硬编码，`openssh.min_version` 配置不生效 | 远程命令的失败输出必须落日志；解析 dpkg/grep 输出统一取第一行；阈值类常量从配置读取、类常量只做兜底 |
+| [22] 卸载驱动 `rmmod nvidia` 报 "Module nvidia is in use"，卸载不干净 | 训练/DCGM/监控进程占着 `/dev/nvidia*`，脚本只杀了 persistenced/fabricmanager | rmmod 前先 `fuser -k /dev/nvidia*`（fuser 无 pgrep -f 的自杀问题）；k8s 场景 device-plugin 会被重建重新占用，杀完立即 rmmod 不留长等待 |
+| `--step X` 没有任何步骤输出却报"部署成功" | 步骤 ID 写错（`--step 0`，实际是 `00`）或步骤没进 `ALL_STEPS`（如 0c），main.py 对不认识的 ID 静默跳过 | 步骤 ID 在进 SSH 之前校验并报错；新步骤必须注册进 ALL_STEPS；见 step_00 常见坑 1、step_0c 常见坑 1 |
+| 只读检查步骤整步被跳过 | `is_configured()` 把"一次性检查、没有持久状态"返回成 True | 只读检查设 `skip_if_configured = False`；True 只表示"目标已达成/明确无需动作"（原则10）；见 step_00 常见坑 1 |
+| 测试步骤报"成功"却没有测试结果（日志：`N 台主机已配置，跳过`） | 测试步骤 40 / 42 / 43 的 `is_configured()` 以"测试工具已存在 / 已安装"为准，工具装过一次之后整步被幂等跳过 | 每次都要跑的测试步骤一律 `skip_if_configured = False`，"工具已安装"不等于"测试已做"；见"性能测试步骤"常见坑 4 |
+| `--step` 每一步都告警"没有关联的阶段"，进度报告和 HTML 报告里没有这些步骤 | 指定步骤执行时没有开阶段，日志器不知道步骤归哪个阶段，登记被直接丢弃 | 指定步骤统一归入一个阶段登记；见"步骤编排"的 `--step` 阶段登记 |
+| 读完一个大文件后命令再也不返回（GPU Burn 结尾读 6.5 MB 日志，只能 Ctrl+C） | `recv_exit_status()` 先于读输出：输出超过 SSH 通道窗口（paramiko 默认 2 MB）后对端被写满，不再发退出码 | 先读完 stdout / stderr 再取退出码（`SSHConnection._read_command_output`）；见"性能测试步骤"常见坑 5 |
+| cuBLAS 每张卡每种精度都报 `error while loading shared libraries: libcublasLt.so.12` | 预编译程序是按 CUDA 12 编译的，节点只装了 CUDA 13 | 按节点的 CUDA 版本选用对应的程序（cu12 / cu13）；缺的那份用补运行库兜底； 运行前用 `ldd` 检查一次；缺的库先在节点上找，找不到用本地的 CUDA 12 运行库包补齐；见"性能测试步骤"常见坑 6 |
+| A100 上 cuBLAS 因缺 FP8 结果整步失败 | 这型 GPU 没有 FP8 Tensor Core，却照样测 FP8 | 测试项按硬件能力取舍：预编译工具运行前先自检能否加载、支持什么；不支持的精度记为"不适用" |
+| 报告里 GPU Burn 有多张卡 0 GFLOPS、NCCL 的数值和单步运行时不一致 | 结果目录是共用的，节点改过主机名后旧文件还留在里面；分析按文件名顺序遍历，排在后面的旧文件把本次的覆盖了 | 采集和分析都只认文件名里是本节点主机名的结果文件；见 step 47 常见坑 1 |
+| cuBLAS FP64 实测 19.4 TFLOPS，报告却写"占理论峰值的 200%" | 理论值取的是向量峰值 9.7 TFLOPS，而 FP64 矩阵乘走 FP64 Tensor Core（峰值 19.5） | 理论值按实测项实际使用的执行单元取；实测超过理论值时先查理论值；见 step 47 常见坑 2 |
+| 测试跑完了，要一份对比理论值的报告只能手工翻日志 | 没有汇总：各步骤各写各的结果文件，理论值、验收线散落在参考项目里 | 采集与排版分离、排版只依赖标准库（`src/report/`，步骤 47），离线机器也能直接出报告 |
+| 健康集群被判"设备不一致" | 编号连续性检查把 rail 卡之外单独编号的卡（`mlx5_14`）当成缺了 8 号卡 | 编号检查只报相邻编号之间的单格缺口；见 step_00 常见坑 2 |
+| 检查步骤判失败，日志里却找不到原因 | 差异明细只放进 StepResult，从不落日志 | 检查类步骤的每条差异/告警必须落日志；见 step_00 常见坑 3 |
+| 健康节点报"GPU 没有有效的NUMA节点" | nvidia-smi 的 PCI 地址（16 位 domain、大写）直接拼 sysfs 路径（4 位 domain、小写） | PCI 地址先归一再拼 sysfs 路径；见 step_00 常见坑 4 |
+| 健康节点报"GPU 没有NVLink连接" | `nvlink --status` 的输出不带对端 GPU，匹配 "to GPU N" 的正则永远不命中 | NVLink 对端取 `nvidia-smi topo -m` 矩阵；见 step_00 常见坑 5 |
+| 批量配置（`storage_template`）没写 `format_disk`，step 06 却格式化了盘 | 加载器对 `storage_template` 默认 True，`nodes[].storage` 默认 False，文档写的是 false | 破坏性开关的默认值在所有配置路径上一致且取安全的一侧；见 step_06 常见坑（2026-12-01） |
+| 存储配置写错（`raid10` 只给 2 块盘、类型拼错）加载时不报错 | 模型按 `StorageType` 枚举比较，加载器给的是字符串，校验恒不命中；且批量节点不查存储 | 模型字段是"加载器给字符串、手工构造给枚举"的混合形态时，比较和序列化都要兼容；校验要覆盖所有配置写法；见 step_06 常见坑（2026-12-01） |
+| 节点命令里出现控制机本地路径 | 节点侧目录写成了不带 `/` 的占位符（`${work_dir}/x`），被当相对路径拼上项目根目录 | 占位符在 isabs 判断之前展开，解析不了就加载期报错（原则19）；见"test_packages 目录配置" |
+| RDMA 带宽测试耗时是预期的两倍 | `post_check()` 里又调了一次 `execute()` | post_check 只做只读校验，不重跑 execute；见 step_0c 常见坑 2 |
+| 200G 网卡做 RDMA 带宽测试，全部判为不达标 | 没配 `theoretical_bandwidth_gbps`，默认按 400 Gbps 判定 | 阈值必须与被测网卡线速一致；不配 compute 段默认 400、配了不填默认 100；见 step_0c |
+| 报告/JSON 里出现 `TestPhase.ROUND_1`、`CheckStatus.PASSED` | 纯 `Enum` 被 `str()` | 枚举进字典/报告统一用 `.value`；见 step_0c 常见坑 3 |
+| `--new-cli` 下步骤分类全是 CUSTOM 或被归成 SYSTEM | `get_step_category` 前缀匹配吃掉长 ID，且步骤 ID 没归一化（`"06"` vs `"step_6"`） | 查表前归一化 ID、按完整键匹配；见"模块化执行框架" |
+| 步骤连不上节点，日志却报"无GPU，跳过测试 / 后置检查失败" | 部署用户≠登录用户且没跑过 step 0d，步骤直连部署用户被拒；探测代码把"连接失败"当成"输出为空"；原因没进部署日志 | 建连失败≠命令输出为空，推断类代码先 `_assert_connected`；失败原因、所用用户、处理办法落日志（原则22）；见"认证参数流转"常见坑 2 |
+| 断线重连后报"无法加载私钥文件 /root/.ssh/id_rsa：不支持的密钥类型"；或节点 `private_key` 写了路径却不影响用哪把钥匙 | 节点 private_key 本是跳板机上的路径，被一边当成控制机路径加载、另一边直接丢弃只靠自动探测；平时靠连通性检查预热的那条缓存连接掩盖 | PROXY 下节点 private_key 是跳板机路径，连上跳板机后取回本地副本再认证；取不到告警回退自动探测；见"认证参数流转"常见坑 3 |
+| 节点 `command not found: unzip`，测试工具包解压失败 | 节点没装 unzip（step 01 才装），只跑测试步骤的集群没走到那一步 | step 25/41/44/45 解压依赖节点上的 unzip；只跑测试的节点先 `apt-get install -y unzip` |
+| step 42 配对测试全部"成功" | `_run_test_on_host` 末尾写死 `success: True` | 步骤成败由各分项结果汇总结算；见"性能测试步骤"常见坑 1 |
+| 目标 CUDA 13.0、节点上装的是 13.1，step 24 仍然跳过安装 | 只比较主版本号 | 按主版本.次版本比较，修补版本号不参与；见 step_24 常见坑 |
+| NCCL 结果表换一个原语就读错数 | 按固定列号取值，而表头的列数和段落顺序随版本、原语变化 | 列的含义从表头读，样本用节点上的真实日志；见"性能测试步骤"常见坑 2 |
+| 自动安装一个小工具，却卸掉了别的软件包 | 直接执行 `apt install`，没有先看安装方案 | 安装前先模拟，方案里有卸载项就拒绝；见"性能测试步骤"常见坑 3 |
+| 以普通用户跑测试，报"上传失败"或目录不存在 | 测试目录建不出来（没权限），后面的步骤接连失败，真正的原因被盖住 | 建目录这一步就核对结果并说明原因（`_ensure_remote_dirs`）；见"性能测试步骤" |
+| [35] kdump-tools 装上了、服务也显示启动成功，内核崩溃后 `/var/crash` 里却没有 vmcore | `makedumpfile` 只是 kdump-tools 的推荐安装项，apt 没带上它；服务照样"启动成功"，只是写不出转储（aicloud-platform 在 A100 集群上实测转储 0 字节） | 装完逐个核对软件包；一个包都不能少；见 step_35 常见坑 1 |
+| [35] 配置成功、重启后也没有生效 | Ubuntu 只在内存不超过 2048 GB 且 `/var` 剩余空间大于 5 倍内存时才启用 kdump，`USE_KDUMP` 是 0；或内核参数里有 crashkernel 但预留为 0（DGX 出厂镜像的 `crashkernel=1G-:0M`） | 启用与否写明 (`USE_KDUMP=1`)，生效看运行态（实际预留的字节数、抓取内核是否加载），不看启动参数的字样；见 step_35 常见坑 2、3 |
 
 ## 目录结构
 
 ```
 gpu-cluster-deploy/
 ├── src/
-│   ├── main.py              # 入口 + GPUDeploy 编排器（run_phase 按 --step/--phase/全量三种模式分流）
+│   ├── main.py              # 入口 + GPUDeploy 编排器（run_phase 按 --step/--phase/全量三种模式分流；run() 收尾自动打印批量执行汇总）
 │   ├── config_loader.py     # YAML → ClusterConfig 解析（node_batch 展开、角色补全在此）
 │   ├── ssh_manager.py       # SSH连接池 + 跳板机管理（认证默认值的中枢）
-│   ├── batch_executor.py    # 批量执行器 (SSH/pdsh)
+│   ├── batch_executor.py    # 批量执行器 (SSH/pdsh)。BatchExecutor.execute 是所有批次的唯一分发点，
+│   │                        #   内含运行级统计（累计/分步骤/失败留样）——统计挂在实例上，
+│   │                        #   跨步骤累计依赖"整个 run 共用一个 BatchExecutor"，自建实例（deployment/
+│   │                        #   step_adapter）的批次不计入 main.py 收尾汇总
 │   ├── package_manager.py   # apt/yum 包管理
 │   ├── cli/  deployment/    # CLI 与部署辅助
 │   ├── models/
@@ -63,7 +106,8 @@ gpu-cluster-deploy/
 │   │   ├── base.py          # BaseStep 基类（run/pre_check/is_configured/post_check 生命周期）
 │   │   ├── step_*.py        # 40+ 部署步骤（00~0f 基础 / 1~19 系统 / 20~28 GPU / 29~34 高级 / 40~45 测试）
 │   │   └── step_final_verification.py  # 99 最终验证
-│   ├── network/             # 连通性/设备发现/RDMA/IB测试/网卡改名/IPResolver 等 15 个模块
+│   ├── network/             # 连通性/设备发现/RDMA测试/step 00 设备检查/IPResolver 等 11 个模块。
+│   │                        #   nic_mapper、nic_renamer（机制错误，见 step 26 常见坑 1）和 ibdev_parser（无调用方）已删除
 │   └── utils/               # logger（含进度/HTML报告）、hosts_parser
 └── config/
     ├── cluster-*.yaml       # 每个集群一份（shunfeng-test / xihu / sailisi / kairui...）
@@ -119,23 +163,40 @@ cluster.yaml → ConfigLoader → ClusterConfig
    _default_password   = jumphost_config.password
    _default_private_key = jumphost_config.private_key (本机key)
                           → 连接跳板机后被覆盖为跳板机私钥本地临时副本
+                          → 0d 执行后更新为最终源密钥（配置显式 private_key 或跳板机同名下载的密钥）
 
 ② get_connection / execute_on_host 回退 (ssh_manager.py)
    if username is None    → _default_username
    if password is None    → _default_password
    if private_key is None AND password is None  → _default_private_key
    # ↑ 有密码时不覆盖 private_key，避免密钥认证抢占密码认证
+   调用方传了 private_key（节点配置的值）:
+     PROXY → 它是跳板机上的路径：连上跳板机后经 SFTP 取回本地副本再认证（_loadable_private_key）
+             取不到 → 告警，退回 _default_private_key
+     DIRECT → 本机路径，原样使用
 
 ③ BaseStep.execute_on_host (base.py)
    username:
      use_login_user=True  → node.username
-     use_login_user=False → deploy_user
+     use_login_user=False → deploy_user        ← 部署用户≠登录用户时直接以它登录，前提是 0d 已配好免密
    auth:
      use_login_user 或 deploy_user==login_user → node.password + node.private_key
-     否则 → private_key=None (依赖 step_0d 已配置的免密)
+     否则 → private_key=None (依赖 step_0d 已配置的免密 / 自动探测的跳板机私钥)
+   连不上 → stderr="无法建立SSH连接: <原因>"，探测类代码先过 _assert_connected() 再读输出
 ```
 
 > **常见坑**: 节点配了 password 但没配 private_key → password 传入后 private_key 保持 None → 不会触发默认私钥覆盖 → 走密码认证 ✓。但如果 password 也没配 → private_key 被默认值覆盖 → 走密钥认证，可能失败。
+
+> **常见坑 2（2026-12-11，xihu-h200：步骤连不上节点，日志却报"无GPU，跳过测试 / 后置检查失败"）**: 配置 `deploy_user: root`、节点登录用户 `ubuntu`，只跑 `--step 41`（没跑过 0d）。测试步骤走 `use_login_user=False`，直接以 `root` 连节点、不带登录密钥，而 root 的 authorized_keys 是空的 → 认证失败。日志完全指不到这里：`_get_gpu_count` 把"连接失败"当"输出为空"处理返回 0 → "无GPU，跳过测试" → 整步 SKIPPED → post_check 失败 → "后置检查失败"；paramiko 的 `Authentication failed` 只打在控制台，没进部署日志；连通性检查只验登录用户，"1/1 节点可达"不代表部署用户能登录。修复原则：
+> - **建连失败的返回值 ≠ 命令输出为空**。探测类代码（数 GPU、看文件在不在）拿到结果先调 `BaseStep._assert_connected()`，连不上就让步骤带着原因失败。
+> - 建连失败必须进部署日志，写清用的哪个用户、哪把钥匙、原因、怎么办（`SSHManager._not_connected_stderr()` 把原因带进 `SSHResult.stderr`，`BaseStep._describe_connect_failure()` 加上下文和处理建议）。
+> - `deploy_user` ≠ 登录用户的前提是 step 0d 已经给部署用户配好免密。只跑测试步骤的集群，把 `deploy_user` 设成登录用户即可。
+
+> **常见坑 3（节点的 private_key 写了跳板机路径，却从来没有被真正使用）**: 节点配置的 `auth_template.private_key`（如 `/root/.ssh/id_rsa`）指的是跳板机上、各节点信任的那把私钥。但 `BaseStep` 曾把它直接交给 SSHManager 当**控制机**路径加载，`BatchExecutor._get_node_auth` 则在 PROXY 模式下直接丢弃它、只靠自动探测（跳板机 `.ssh` 下按 `id_rsa → id_ed25519 → …` 取第一个）。后果有两个：① 配置写的路径不影响用哪把钥匙，跳板机上有多把钥匙时只能碰运气；② 缓存连接断开后 `BaseStep` 这条路重连必失败，报 `无法加载私钥文件 /root/.ssh/id_rsa：不支持的密钥类型`——平时不报错，只是因为连通性检查已经用自动探测的私钥建好了 `user@host` 连接，后面全部命中缓存。修复原则：
+> - PROXY 模式下节点 `private_key` 的语义是"跳板机上的路径"。SSHManager 在连上跳板机之后经 SFTP 取回本地副本再认证（`_loadable_private_key` → `_jumphost_private_key`），`~` 按跳板机登录用户的家目录展开；DIRECT 模式下它就是本机路径。使用说明见 `config/README.md`。
+> - 取不到这个文件时既不能静默也不能直接失败：告警后退回自动探测到的跳板机私钥（存量配置里写的路径未必和跳板机上的文件对得上，那些集群原本就靠自动探测在跑）。
+> - 本机密钥（登录跳板机用的私钥、已取回的副本）不再二次解析；断开时删除副本并清空登记，否则重连后会拿到已经不存在的路径。
+> - 报错先分清"文件不存在"和"格式不对"：`_load_private_key` 对不存在的文件单独报 `私钥文件不存在`。
 
 ## 步骤编排 (main.py)
 
@@ -143,7 +204,7 @@ cluster.yaml → ConfigLoader → ClusterConfig
 Phase 0: 设备检查  [00]
 Phase 1: 初始化    [0d→0e→0f→09→01]  ← 0d完成后才有免密，后续步骤依赖此；0f DNS在01安装依赖前配置
 Phase 2: 系统检查  [02,02b,03,04]
-Phase 3: 系统配置  [05,06,07,08,15,16,17,18,19]
+Phase 3: 系统配置  [05,06,07,08,15,16,17,18,19,35]
 Phase 4: 用户权限  [10,12,13]
 Phase 5: GPU驱动   [20-28]
 Phase 6: 高级配置  [29,30,34]
@@ -151,6 +212,69 @@ Phase 7: 验证      [99]
 ```
 
 > **依赖关系**: Phase 1 的 0d 是分水岭——0d 之前用密码/本机密钥连节点，0d 之后节点间免密互访。0f DNS 必须在 01 安装依赖之前，否则 apt 等包下载可能失败。
+
+> **--step 的 ID 校验 (2026-12-01)**: `--step` 传的 ID 不在 `STEP_MAP` 里时，main.py 在进 SSH 之前就报错并列出可用 ID。此前不认识的 ID 被静默跳过并报"部署成功"（run.sh 的 `--step 0` 就是这样空转了很久）。`STEP_MAP` 由 `ALL_STEPS` 生成——新步骤没进 `ALL_STEPS` 就等于不存在。0b/0c 不在任何 phase 里，只响应显式 `--step`。
+
+> **--step 的阶段登记 (2026-12-22)**: 用 `--step` 指定步骤时，main.py 先开一个"指定步骤执行"阶段（编号 `GPUClusterDeploy.EXPLICIT_STEPS_PHASE` = 8，0 到 7 已被完整部署的阶段占用），步骤跑完后收尾。此前这种方式不开阶段：日志器每一步都告警"没有关联的阶段"，步骤的登记也被丢弃，进度报告和 HTML 报告里查不到这次跑了什么。测试步骤（40 到 46）不在任何 phase 里，全部走这条路径。
+
+## step_00 设备一致性检查 (step_0_device_check.py)
+
+只读检查，不向节点写任何东西（fix_suggestions 生成的修复命令只是报告文本，不执行）。逐节点发现 RDMA / 以太网 / GPU / NVMe 设备后做三类比对：
+
+```
+MISSING   多数节点都有的设备，个别节点没有
+EXTRA     个别节点多出的设备
+MISMATCH  节点内设备编号不连续——只报"相邻两个现有编号之间恰好缺一个"的缺口
+
+配置: cluster.yaml 的 network.device_consistency_check
+      (enabled / check_items / check_rdma|ethernet|gpu|nvme / tolerance_level)
+      不配 = 全部检查 + strict；写了这几个以外的字段在加载配置时报错
+容忍级别: strict   任何差异都失败
+          moderate 有设备缺失或编号异常就失败，仅"个别节点多出设备"不失败
+          lenient  从不因设备差异失败，只告警
+          各节点 GPU 数量不一致一律失败，不受容忍级别影响
+```
+
+> **常见坑 1（步骤从未真正执行过）**: run.sh 写的是 `--step 0`，步骤 ID 实际是 `00`，main.py 对不认识的 ID 静默跳过并报"部署成功"。即使改成 `--step 00` 也跑不起来：`is_configured()` 两个分支都返回 True——把"一次性检查、没有持久状态"当成了"已配置"，被 `skip_if_configured` 整步跳过。修复原则：只读检查步骤必须设 `skip_if_configured = False`（同 step 44）；`is_configured` 的 True 只表示"目标已达成/明确无需动作"（原则10）；main.py 在进 SSH 之前校验步骤 ID（2026-12-01）。
+
+> **常见坑 2（健康集群被判 inconsistent）**: 某集群 3 台节点各报一个 `rdma_sequence 设备序列不连续，缺失索引: [8]`，默认 strict 下步骤失败。根因：编号连续性检查按"从最小编号起连续 len 个"判断，节点是 8 张 rail 卡 `mlx5_00~07` 加一张单独编号的 `mlx5_14`，被当成缺了 8 号卡。修复原则：编号检查只报"夹在两个现有编号之间的单格缺口"（固定命名下掉一张卡的特征，如 rail 命名缺 `mlx5_4`）；相隔较远的零散编号属于另一套编号，不算缺卡；相邻缺两张以上由跨节点 MISSING 比对负责。靠放宽 tolerance_level 救不了这种误报——moderate 下 mismatch 超过 2 个直接升 CRITICAL（2026-12-01）。
+
+> **常见坑 3（判了失败不给原因）**: 差异明细只放进 `StepResult.warnings/errors`，从不进日志，现场只看到"部署失败"。修复原则：检查类步骤的每条差异和告警必须落日志。另："各节点 GPU 数量不一致"曾只进 `errors` 不影响判定（步骤仍返回成功），现一律判失败（2026-12-01）。
+
+> **常见坑 4（健康节点报"GPU 没有有效的NUMA节点"）**: nvidia-smi 给的 PCI 地址是 16 位 domain 加大写（`00000000:2A:00.0`），sysfs 设备目录是 4 位 domain 加小写（`0000:2a:00.0`），直接拼路径读 numa_node 必然失败、全部 -1。修复原则：nvidia-smi 的 PCI 地址先经 `normalize_pci_address` 归一（4 位 domain、小写、不带 domain 的短形态补 0000）再拼 sysfs 路径；与 aicloud-platform 的 net_facts 做法一致，那边踩过同一个坑（2026-12-01）。
+
+> **常见坑 5（健康节点报"GPU 没有NVLink连接"）**: 旧实现逐卡跑 `nvlink --status` 并匹配 `Link 0: 25 GB/s to GPU N`，而该命令的实际输出是 `Link N: 26.562 GB/s`，不带对端，从来没有匹配成功过。修复原则：GPU 之间的 NVLink 对端关系取自 `nvidia-smi topo -m` 矩阵（单元格 NV#；表头带 ANSI 转义和 NIC 列，按列位置取 GPU 列），每节点一条命令；矩阵读不出时用 `nvlink --status` 数激活链路兜底；只有"部分 GPU 没有 NVLink"才告警，整机没有是 PCIe 卡机型的正常形态（2026-12-01）。
+
+> **性能**: RDMA 设备的 NUMA 归属、NVLink 矩阵每节点各查一次。旧实现每块 GPU 都重查一遍全部 RDMA 设备，单节点约 160 条命令；修后 GPU 拓扑部分 3 台约 20 秒，step 00 整体（3 台）实测约 96 秒，其余时间花在 device_discovery 逐设备、逐网口的串行查询上。
+
+## step_0b / step_0c 网络检查与 RDMA 带宽测试 (network/)
+
+```
+step_0b 网络连通性检查:  节点间两两 ping + DNS + HTTP；永不阻断部署；报告落 reports/network_check_*.md
+step_0c RDMA 带宽测试:   节点状态检查 → 只选速度最快的 RoCE 网卡 → RoCE ping → 三轮 ib_write_bw
+                         (相邻配对 / 错位配对 / 异常定位；round1 全部正常则跳过 round2)
+                         会在节点上起 ib_write_bw 进程，不属于只读操作
+
+step_0c 的设备选择 (rdma_detector.select_roce_devices):
+  一条命令读出全部设备的全部端口：link_layer / 速率 / 端口状态
+  速率以 ibstat 为主源（直接给数字，含 Active 态语义），读不到才退回 sysfs 的 rate 文本
+  多端口设备取速率最高的 RoCE 口（与 aicloud-platform 的 net_facts 一致）
+  link_layer=Ethernet 即 RoCE；按速率分组，只测最快的一组，其余列为"未纳入"
+  同时报告数量最多的一类及其数量（最快的一类不一定数量最多）
+  没有 RoCE 设备（纯 IB 集群）或速率读不到时退回"全部设备都测"——不能把设备筛没
+  sysfs rate 文本格式随内核而异: "200 Gb/sec (4X HDR)" / "400 GbE (4X NDR)" / "Max: …;Active: …"
+  有 Max 行取 Max（网卡自身能力，不随链路 up/down 变化）
+
+判定阈值: network.compute.theoretical_bandwidth_gbps（main.py 的 --step 0c 固定测 compute 网络）
+  不配 compute 段 → 默认 400；配了 compute 段但不填这一项 → 加载器默认 100
+  两个默认值不一致，网卡不是 400G 时必须显式填，否则整批判为不达标
+```
+
+> **常见坑 1（step_0c 从未注册）**: `NetworkRDMATest` 被 import、README 也列了 0c，但不在 `ALL_STEPS` 里，`--step 0c` 静默空转并报"部署成功"。修复原则：新步骤必须进 `ALL_STEPS`，`STEP_MAP` 由它生成（2026-12-01 已注册；它不在任何 phase 里，只响应显式 `--step 0c`）。
+
+> **常见坑 2（整套带宽测试跑两遍）**: `post_check()` 里又调了一次 `execute()`，而 `BaseStep.run` 在执行成功后会调用 `post_check`，测试耗时翻倍且第二次的偶发失败会让步骤判失败。修复原则：`post_check` 只做只读校验，不得重跑 `execute()`（2026-12-01）。
+
+> **常见坑 3（报告里出现 `TestPhase.ROUND_1` / `CheckStatus.PASSED`）**: 这些枚举是纯 `Enum`，`to_dict()` 里用 `str(x)` 得到 `类名.成员名`；同文件另一些 `to_dict` 用的是 `.value`，下游 CLI 按 `"normal"` 这类字符串比较。修复原则：枚举进字典/报告统一用 `.value`（或像 `RDMADeviceType` 那样给枚举加 `__str__` 返回 value）（2026-12-01）。
 
 ## step_0d SSH免密流程 (step_0d_ssh_key.py)
 
@@ -161,27 +285,58 @@ execute(hosts):
   0. 验证每个host有login_user
   1. _create_deploy_user_if_needed (deploy_user ≠ login_user时创建)
   2. _get_ssh_users → 需要配置免密的用户列表
-  2.5. 获取源密钥对:
-       PROXY模式 → _get_jumphost_keypair():
-         a) 读取/生成跳板机密钥对
-         b) 跳板机公钥添加到自身authorized_keys
-         c) 确保私钥下载到本地（自动检测或手动下载）
-         d) 更新 ssh_manager._default_private_key
-       DIRECT模式 → _get_local_keypair(): 从本机~/.ssh/读取
+  2.5. 获取源密钥对（源密钥落地的文件名跟随密钥类型，如 ed25519 → id_ed25519，不硬编码 id_rsa）:
+       ① _get_configured_keypair(): 配置显式写的 private_key（控制机可读，PROXY 时
+          jumphost.auth.private_key 优先）→ 全集群沿用，不生成任何新密钥对，
+          并更新 ssh_manager._default_private_key（后续连接与它配对）
+       ② PROXY → _get_jumphost_keypair(): 跳板机同名探测（已下载的 > id_ed25519 > id_rsa），
+          全都没有 → 生成 ed25519；pub/priv 同名配对后下载本地更新 _default
+       ③ DIRECT → _get_local_keypair(): 从本机~/.ssh/读取 (id_ed25519 优先)
+       ④ ①②③ 都失败 → 每个节点 ssh-keygen 生成 (ed25519)
   3. 配置密钥:
        有源密钥 → 复用源密钥对写入所有节点 (不重新生成)
        无源密钥 → 每个节点 ssh-keygen 生成
   4. 收集公钥:
        有源密钥 → 跳过 (所有节点密钥相同)
        无源密钥 → 从每个节点收集
-  5. 分发公钥 → authorized_keys (临时文件→去重→正式文件)
+  5. 分发公钥 → authorized_keys (临时文件→合并已有条目→去重→正式文件，不覆盖重建)
   6. 配置 SSH 客户端 (StrictHostKeyChecking no)
   7. 配置 sshd (ClientAliveInterval 等)
 ```
 
-> **源密钥方法**: `_get_jumphost_keypair()` (PROXY) 和 `_get_local_keypair()` (DIRECT) 返回统一格式 `(pubkey, private_key_path)`，后续逻辑无需区分模式。
+> **源密钥方法**: `_get_configured_keypair()`（配置显式指定，最高优先级）、`_get_jumphost_keypair()` (PROXY) 和 `_get_local_keypair()` (DIRECT) 返回统一格式 `(pubkey, private_key_path)`，后续逻辑无需区分来源。
+
+> **常见坑 (2026-10-13)**: 配置 `jumphost.auth.private_key` 指向交付密钥 id_ed25519_h800，日志却报"[跳板机] 未找到密钥，生成新密钥对"，节点最终拿到**错配对**（公钥=跳板机新生成的 rsa，私钥=临时下载的 id_ed25519，都存成 id_rsa）——根因：源密钥探测只看跳板机 `~/.ssh/id_rsa.pub`，其它名字一律当"没有"；两条密钥探测路径（ssh_manager._detect 优先 id_rsa、step_0d 只认 id_rsa.pub）各自选钥匙；authorized_keys 全量重建还冲掉了节点原有信任条目。修复原则: ① 显式配置的密钥字段必须被消费——用户写的 private_key 就是源密钥，"探测不到"不成立；② 节点密钥文件名必须跟随类型（id_ed25519），所有 is_configured/09/最终验证同步感知，只认 id_rsa 的检查会把 ed25519 集群误判"未配置"；③ pub/priv 同名配对是硬不变量；④ authorized_keys 合并写入，绝不覆盖重建（重建会把工具自身下次连接依赖的信任也清掉）。
 
 > **关键牵连**: PROXY模式下如果跳板机没有预存密钥，`_get_jumphost_keypair()` 会生成新密钥并手动下载私钥到本地，同时更新 `ssh_manager._default_private_key`。这确保后续所有步骤连接节点时使用正确的私钥。
+
+## 节点联网代理 node_proxy（step_0g_node_proxy.py + base.py smart_download）
+
+节点**自己发起**的联网只有两类，代理就只覆盖这两处（大文件由控制机下载分发，不占节点网络）：
+
+| 场景 | 消费点 | 机制 |
+|------|--------|------|
+| 各步骤的 apt-get（step 1/4/6/20/23/30/34） | step_0g | 写 `/etc/apt/apt.conf.d/95proxy`（对节点上手动 apt 也生效） |
+| 节点上 wget/curl 在线下载（step 23 fabricmanager deb、cuda-keyring） | `BaseStep.smart_download` | 下载脚本内 `export http_proxy/https_proxy/no_proxy`（wget/curl 都认） |
+
+```
+配置（cluster.yaml 顶层，可选，不配 = 节点直连，行为与原来完全一致）:
+  node_proxy:
+    address: "http://<代理IP>:<端口>"        # 直接填长期有效的代理（常用形态）
+    no_proxy: "localhost,127.0.0.1,10.100.0.0/16,.svc,.cluster.local"
+
+设计要点:
+  1. 工具是 address 的纯消费者：不安装、不管理代理服务本身，
+     更不会动跳板机（k8s管理节点）——想用跳板机当代理需用户手动部署（如 squid）
+  2. address 单字段，http:// 代理同时承载 https（CONNECT 隧道）
+  3. no_proxy 必须含集群网段——防止节点间/k8s 内部通信被引进代理
+  4. apt 不吃环境变量代理（sudo 会洗掉 env），必须走 apt.conf.d 文件；
+     wget/curl 正相反，环境变量注入即可，两类场景机制不可互换
+  5. step_0g 幂等：只写自己的 95proxy 文件，不碰 apt 其他配置；地址已在则不重写
+  6. 注册在 phase 1（0f 之后、01 依赖安装之前），也支持 --step 0g 单独跑
+```
+
+> **代理来源约定**: 用户一般直接提供长期有效的联网代理，`address` 填那个地址即可（cluster.yaml 注释里有"当前使用来源"备注栏，交接时能看出代理是谁提供的）。跳板机当代理是备选方案——需用户手动在跳板机部署（squid 等），工具绝不自动在跳板机上装服务；且要注意跳板机重装/重启时代理会丢，长期可用性不如独立代理。
 
 ## step_09 hosts绑定 + 节点间免密 (step_9_hostname_hosts.py)
 
@@ -200,7 +355,7 @@ hosts条目来源:
   6. 验证所有条目已写入
 
 节点间互相免密 (_setup_cross_ssh):
-  1. 每个节点确保部署用户有 SSH 密钥对（已有则复用，否则 ssh-keygen）
+  1. 每个节点确保部署用户有 SSH 密钥对（已有任意类型则复用，否则生成 ed25519；密钥文件名不硬编码）
   2. 收集所有节点公钥
   3. 去重后分发到每个节点的 authorized_keys（grep -qF 精确匹配去重）
   4. 配置 SSH 客户端 StrictHostKeyChecking no
@@ -255,6 +410,10 @@ is_configured 检查项:
 
 > **配置兼容**: `node_batch.storage` 和 `node_batch.storage_template` 两种写法都能被 ConfigLoader 正确解析。
 
+> **常见坑 (2026-12-01)：批量配置漏写 format_disk 等于同意清盘**: `nodes[].storage` 不写 `format_disk` 时默认 False，但 ConfigLoader 对 `node_batch.storage_template` 默认的是 True——和数据类、另一条路径、文档里写的"默认 false"全部相反。用批量配置的集群只要漏写这一项，step 06 就会按格式化执行（现有配置都显式写了，尚未实际触发）。修复原则：破坏性开关的默认值在所有配置路径上必须一致且取安全的一侧；新增一条加载配置层面的回归测试（`test_format_disk_default_in_storage_template`）——此前只测了数据类默认值和 `nodes[]`，这个 True 一直没被测到（原则14 的延伸：守卫的默认值和守卫本身同样重要）。
+
+> **常见坑 (2026-12-01)：`StorageConfig` 的校验形同虚设**: ConfigLoader 把 `storage.type` 存成字符串，而模型里的 `_validate()` 和 `to_dict()` 按 `StorageType` 枚举比较——`"raid10" in (StorageType.RAID1, StorageType.RAID10)` 恒为 False，所以 `validate()` 对真实配置从不报错（raid10 只给 2 块盘也能通过）；`to_dict()` 则直接抛 `'str' object has no attribute 'value'`。step 06 自己按 `.value` 字符串比较，部署路径不受影响。修复原则：模型字段如果是"加载器给字符串、手工构造给枚举"的混合形态，比较和序列化两种都要兼容，或让加载器统一给枚举。`to_dict()` 已修。`_validate()` 同日修好：兼容字符串和枚举两种类型，未知类型直接报错；同时发现 `validate()` 只在"逐个写 nodes[]"的分支里调用它，批量节点（共享 storage_template）的存储配置从来没被校验过——现在两种写法都查，按内容去重、同一种错误只报一次。修好后对 14 份现有集群配置（25 个带存储的节点）只读核对，全部通过。配套回归测试 `tests/test_batch_config.py::TestStorageValidation`。
+
 ## step_08 rc-local (step_8_rc_local.py)
 
 ```
@@ -271,7 +430,7 @@ is_configured 检查项:
 ```
 is_configured 判断:
   mode=keep + lock_version=false → True (跳过)
-  mode=keep + lock_version=true  → 检查GRUB配置
+  mode=keep + lock_version=true  → 检查GRUB配置（锁定版本必须等于 uname -r，不一致返回 False）
   mode=specify                   → 检查GRUB配置
 
 execute 逻辑:
@@ -280,7 +439,43 @@ execute 逻辑:
   mode=specify                   → 执行GRUB锁定
 ```
 
-> **常见坑**: `is_configured()` 在 `mode=keep` 时不能直接返回 True，必须检查 `keep.lock_version`。否则 `lock_version=true` 的场景下步骤会被跳过，GRUB配置不会被修改。
+> **常见坑1**: `is_configured()` 在 `mode=keep` 时不能直接返回 True，必须检查 `keep.lock_version`。否则 `lock_version=true` 的场景下步骤会被跳过，GRUB配置不会被修改。
+>
+> **常见坑2**: `KernelConfig.keep` 是 dict（config_loader.py 定义），读它必须用 `.get()`。曾经的实现用 `getattr(keep, 'lock_version', False)` 属性访问——dict 上永远返回 False，`lock_version: true` 的配置被静默忽略，锁定从未执行过（2026-10-19 修复，统一走 `_keep_flag()` helper）。同理 `update_grub` 也从同一 helper 读。
+>
+> **常见坑3**: 锁定后内核被升级（运行 187、锁的还是 119）不算"已配置"——重启会回退旧内核，GPU/MLNX 模块为运行内核编译，有加载失败风险。`is_configured` 校验"GRUB 锁定版本 == uname -r"，不一致返回 False 触发重新锁定。
+
+## step_35 Kdump 崩溃转储 (step_35_kdump.py)
+
+步骤 19 让内核在进程挂死时 panic；这一步让 panic 之后能生成 vmcore。做法与 aicloud-platform 的 deploy step_10 一致：安装 kdump-tools / kexec-tools / makedumpfile，crashkernel 按物理内存分档（不到 2 GB 用 128M，依次到 64 GB 以上用 2G，可用 `kdump.crashkernel` 指定），转储到 `/var/crash`。
+
+```
+每台节点:
+  1. 读状态（一条只读命令）: 软件包、物理内存、/proc/cmdline、预留的字节数、抓取内核是否加载、服务状态、GRUB 里的 crashkernel
+  2. 缺的软件包: 先 apt-get -s 模拟（有卸载项就拒绝）→ 安装 → 再逐个核对
+  3. /etc/default/kdump-tools: 只设 USE_KDUMP=1 和 KDUMP_COREDIR，已有的改、没有的追加，首次改动前留 .bak
+  4. /etc/default/grub.d/kdump-tools.cfg: 把这一行里的 crashkernel 换成分档值 → update-grub → 核对 grub.cfg
+  5. 转储目录（新建的是 1777，已有的不改权限）+ 开机启动
+  6. 当前内核已经预留了内存（重启过）才启动服务、复查；否则报告"等待重启"
+
+生效 = 三个软件包都在 + USE_KDUMP=1 + 转储目录一致 + GRUB 带有 crashkernel
+       + 实际预留的字节数 ≥ crashkernel 指定的大小 + kexec_crash_loaded=1 + kdump-tools 服务 active
+```
+
+配置：`versions.yaml` 的 `kdump` 段（`enabled` / `crashkernel` / `crash_dir`），写法与分档表见 `config/README.md`。
+
+> **与参考项目不同的三处**（依据 kdump-tools 软件包本身，1:1.10.5ubuntu2，Ubuntu 22.04；24.04 相同）:
+> - **只改两项配置，不做整份覆盖**。`/etc/default/kdump-tools` 是安装脚本从软件包的默认文件生成的，带注释和其它选项，这里只动 `USE_KDUMP` 和 `KDUMP_COREDIR`。参考项目用四行内容覆盖了整个文件，其中 `KDUMP_CMDLINE_APPEND="reset_devices irqpoll nr_cpus=1 nousb"` 去掉了软件包默认值里的 `systemd.unit=kdump-tools-dump.service`——新版软件包靠它完成转储，这里不改这一项，转储过滤参数（`MAKEDUMP_ARGS`）同理。
+> - **crashkernel 的值写进软件包自带的那个文件**。Ubuntu 22.04 / 24.04 的 `/etc/default/grub.d/kdump-tools.cfg` 自带按内存分档的区间写法（128 GB 以上预留 4 GB）；这里只把这一行里的值换成分档表的值，与参考项目的 2G 保持一致，要改回 4 GB 在配置里写 `crashkernel: "4G"`。
+> - **"等待重启"是单独的状态**。工具不重启节点，配置写完、还没重启时步骤算成功并给出警告；step 99 记为告警而不是失败。
+
+> **常见坑 1（服务启动成功，却没有转储）**: `makedumpfile` 在软件包里只是推荐安装项（Recommends），不是依赖。只装 kdump-tools 时抓取内核能启动，但写不出 vmcore——aicloud-platform 2026-09-16 在 A100 集群上实测崩溃后转储为 0 字节。修复原则：安装之后按 `dpkg-query` 的状态逐个核对三个包，缺任何一个都让步骤失败，并给出离线安装的办法（原则20 的"失败必有原因"）。
+
+> **常见坑 2（大内存机器装完默认是关闭的）**: Ubuntu 的安装程序只在"内存不超过 2048 GB，且 `/var` 剩余空间大于 5 倍内存"时把 `USE_KDUMP` 设成 1，GPU 服务器基本都不满足，装完之后 kdump 是关闭状态。修复原则：启用与否由这一步显式写 `USE_KDUMP=1`；判定时读运行态，不假定安装程序的默认值。
+
+> **常见坑 3（内核参数里有 crashkernel，不等于已经生效）**: aicloud-platform 2026-10-13 在 DGX 出厂镜像上，只在 `/proc/cmdline` 里看到 `crashkernel=` 就判定"已生效"并跳过了全部配置——那台机器出厂的是 `crashkernel=1G-:0M`，预留为 0。另外 GRUB 里写好之后要重启才生效，重启之前预留同样是 0。修复原则：生效看三件运行态的事——实际预留的字节数不小于设定值、抓取内核已加载（`kexec_crash_loaded=1`）、服务在运行；启动参数的字样不算数（原则29）。
+
+> **发到节点上的脚本必须在本机真实执行过**: 这一步的脚本里有引号、`$()`、sed 表达式，开发时有三处单引号没有配对，假节点按命令里的字样应答，完全看不出来。现在 `tests/test_kdump_step.py` 对每一条生成的命令做 sh / bash / dash 的语法检查（含按 `SSHConnection.execute` 的方式包进 sudo 之后的形式），并把写配置、改 GRUB、建目录三段脚本放到临时目录里执行、核对结果（原则21 的延伸）。
 
 ## step_26 RDMA设备rail统一命名 (step_26_rdma_rename.py)
 
@@ -310,7 +505,7 @@ rail 判定 (以 IP 为准, 网卡名表只做交叉校验):
 is_configured: 命名对齐 + 持久化(脚本+unit)齐全 才算已配置
 ```
 
-> **常见坑 1**: 改 RDMA 设备名用的是 `rdma dev set <dev> name <new>`（RDMA 子系统），和 netdev 改名（udev `SUBSYSTEM=="net"` + `NAME=`）是两个不相干的命名空间。`nic_renamer.py` 里的 `RDMARenamer` 用 `ip link set` 改 RDMA 设备名——机制错误，勿用；`step_26b_ethernet_rename.py` 未注册进 `ALL_STEPS`（死代码），且会把所有网卡（含 bond）改成 ethN，勿启用。
+> **常见坑 1**: 改 RDMA 设备名用的是 `rdma dev set <dev> name <new>`（RDMA 子系统），和 netdev 改名（udev `SUBSYSTEM=="net"` + `NAME=`）是两个不相干的命名空间。已删除的 `nic_renamer.py` 曾用 `ip link set` 改 RDMA 设备名，机制错误（2026-12-01 删除）；`step_26b_ethernet_rename.py` 未注册进 `ALL_STEPS`（死代码），且会把所有网卡（含 bond）改成 ethN，勿启用。
 > **常见坑 2**: `is_configured` 只查命名结果不查持久化，会让"手工改过名但没装 unit"的节点被跳过——重启后命名即丢失。见事故档案 2026-09-12。
 
 ## step_34 NFS配置 (step_34_nfs_config.py)
@@ -394,13 +589,15 @@ NVLink检测: nvidia-smi nvlink --status | grep GPU, 无NVLink的节点跳过
 ```
 安装流程:
   1. _detect_cuda_batch: nvcc -V / version.txt / /usr/local/cuda-* 三法检测
-  2. 主版本匹配 → 跳过; 主版本不匹配 → 卸载重装; 无CUDA → 直接安装
+  2. 主版本.次版本匹配（13.0 对 13.0.0）→ 跳过; 不匹配（13.1 对 13.0）→ 卸载重装; 无CUDA → 直接安装
   3. _uninstall_cuda_batch: cuda-uninstaller + 残留文件清理 + 环境变量清理
   4. _prepare_package: 本地/local_file/download_url 三选一准备安装包
   5. _install_cuda_batch: .run --toolkit --no-drm --silent → 软链/usr/local/cuda → /etc/profile环境变量 → nvcc -V验证
 
-is_configured: mode=keep直接True; 否则按nvcc版本与目标版本主版本号比对
+is_configured: mode=keep直接True; 否则按nvcc版本与目标版本的主版本.次版本比对
 ```
+
+> **常见坑（只比主版本号）**: 原实现只要主版本号相同就视为已安装：目标 13.0.0、节点上装的是 13.1 时被跳过。修复原则：CUDA Toolkit 以主版本.次版本区分（13.0 / 12.8 / 13.1），第三段是修补版本号，不参与比较（`toolkit_version`）；安装后的验证同样核对主版本.次版本，不能只在输出里找到主版本号就算通过（2026-12-22）。
 
 > **卸载不再用 apt purge (关键)**: 原 `_uninstall_cuda_batch` 含 `apt-get purge 'cuda*' 'libcuda*' 'nvidia-cuda*'`,已删除。原因: `'libcuda*'` 会误伤驱动的 `libcuda1` 用户态库 (nvidia-smi/fabricmanager/container toolkit 全依赖它),purge后驱动用户态断裂。toolkit通过 `cuda-uninstaller` + 残留文件清理即可干净卸载。`nvidia-fabricmanager` 包名不含cuda,本就不受这三个通配符影响。
 
@@ -418,7 +615,11 @@ is_configured: mode=keep直接True; 否则按nvcc版本与目标版本主版本�
         step_44 额外支持 gpuburn_compile_strategy 覆盖全局值
   2. 编译节点: 获取compute_cap(nvidia-smi) + cuda_version(nvcc) → 强制重编
   3. _upload_and_build_gpuburn: 上传zip → 解压 → 恢复Makefile_bk → sed改COMPUTE/CUDA_VERSION → make
-  4. 所有GPU节点并行 _run_test_on_host: gpu_burn -tc {duration} (Tensor Core压测)
+  4. 所有GPU节点并行 _run_test_on_host: 逐档运行，每档 {duration} 秒
+     默认只跑 tc(-tc)；档位由 test_packages.gpuburn_modes 或命令行 --gpuburn-modes 决定
+     （dp=-d 双精度，sp=单精度，tc=Tensor Core；两者都没指定时是 tc）
+     每档跑完 pkill -9 -x gpu_burn 清掉残留进程（它们继续占显存；用 -x 按进程名匹配，不能用 -f）
+     每档的结论由输出决定（bench_parsers.parse_gpuburn_log / gpuburn_verdict），见"性能测试步骤"
 
 nvcc自动检测: 优先 /usr/local/cuda/bin/nvcc, 回退 PATH 中的 nvcc
   (CUDA装在/usr/local/cuda但不在PATH时, nvcc命令不可用, 必须显式走绝对路径)
@@ -436,6 +637,113 @@ nvcc自动检测: 优先 /usr/local/cuda/bin/nvcc, 回退 PATH 中的 nvcc
 
 > **PTX toolchain不兼容**: `cuModuleLoad` 报 `PTX was compiled with an unsupported toolchain` = 编译compare.ptx的nvcc工具链版本高于驱动能JIT的PTX ISA。根因是toolkit版本高于driver (如toolkit 13.1 + driver 580)。解决: 降toolkit到与driver匹配 (如13.0),强制重编重新生成PTX。
 
+## 性能测试步骤 step_40~46 (steps + utils/bench_parsers.py)
+
+口径沿用 aicloud-platform 的 `skills/tests` 同名测试。改这些步骤前先对照平台当前的做法：迭代次数、原语清单、判定阈值都来自那边的用户规约。
+
+| 步骤 | 测什么 | 怎样算有结果 | 结论 |
+|------|--------|--------------|------|
+| 40 cuBLAS | 每卡 8 种精度的矩阵乘算力 | 每卡每种精度都有 `Gflops =` 数值 | 缺任何一项即失败；卡间偏差超过 5% 提示慢卡 |
+| 41 NCCL 单机 | 默认测 all_reduce 和 alltoall 两个原语（可配置扩到四个并加跑 Ring） | 退出码为 0，且结果表每一行都读到了带宽 | 任一项没有结果即失败；只记录，不设阈值 |
+| 42 NCCL 配对 | 相邻两卡一组跑 all_reduce | 同上 | 任一组没有结果即失败；平均带宽不到最快一组 60% 提示 |
+| 43 sysbench | 线程数从 1 倍增到满核，每档固定秒数 | 至少有一档读到 `events per second` | 一档都没有即失败；只记录 |
+| 44 GPU Burn | 默认只跑 Tensor Core 一档；档位可选 dp / sp / tc | 输出里有 `Tested N GPUs` 汇总 | 掉卡、计算错误、温度达到 90°C 即失败；算力偏差超过 10% 或温度超过 88°C 告警 |
+| 46 STREAM | CPU 内存带宽（Copy / Scale / Add / Triad） | 输出里有 `Triad:` 行 | 验收值优先；否则按理论带宽利用率（不低于 85% 通过、60% 到 85% 告警、低于 60% 失败）；理论值未知时只记录 |
+
+> **有效结果看输出，不看退出码**: NCCL-Tests 遇到网络或环境问题会带着报错退出，gpu_burn 被杀死时没有 `Tested N GPUs` 汇总，STREAM 被系统杀掉时没有结果表。每个测试都有一套"怎样算有结果"的判定（`bench_parsers.py`），步骤按它和各项结果的汇总结算成败（原则23，2026-12-22）。
+
+> **常见坑 1（配对测试永远"成功"）**: step 42 的 `_run_test_on_host` 不论每组结果如何都返回 `success: True`，失败的配对只在日志里。修复原则：步骤的成败必须由每一项结果汇总结算，不能在函数末尾写死 True。
+
+> **常见坑 2（按列号解析结果表）**: NCCL-Tests 的表头随版本和原语变化：2.18 的 all_reduce 比 2.12 多出 `redop` / `root` 两列，in-place 与 out-of-place 的先后顺序不固定，`#wrong` 列可能是 `N/A`。按固定列号或 `awk '{print $10}'` 取值，换一个原语就会读错。修复原则：列的含义从表头行读出来再取数（`parse_nccl_tests_log`），样本用节点上的真实日志写测试（原则21，2026-12-22）。
+
+> **常见坑 3（装一个小工具却卸掉了别的软件）**: step 43 原来直接 `apt install -y sysbench`。在软件包有依赖冲突的机器上（网络驱动常自带一套依赖），apt 的方案里可能包含卸载项。修复原则：自动安装软件包之前先 `apt-get -s` 模拟，方案里有要卸载的包就拒绝并提示人工检查。
+
+> **常见坑 4（工具装过之后测试不再运行）**: 2026-12-22，`--step 43` 在已装 sysbench 的节点上输出 `1 台主机已配置，跳过`，步骤状态 SKIPPED，随后报"部署成功"，实际一个线程档位都没测。根因是两个设定叠在一起：step 40 / 42 / 43 的 `is_configured()` 回答的是"测试工具是否存在"，而 `BaseStep.run()` 默认把 `is_configured()` 为 True 的节点整步跳过。对配置步骤这是幂等，对测试步骤等于"只在第一次安装时测一次"。同一个需求当时有三种写法：40 / 42 / 43 会被跳过，41 / 45 靠 `is_configured()` 恒返回 False 躲过，44 / 46 设了 `skip_if_configured = False`。修复原则：测试步骤每次运行都要产生新的结果，一律设 `skip_if_configured = False`，"工具已安装"不能表示完成；这类问题在日志里长得和正常的幂等跳过一模一样，靠事后读日志发现不了，所以由测试 `TestTestStepsAlwaysRun` 对 40 到 46 逐个断言"工具已存在也必须执行"（原则20，2026-12-22）。
+
+> **STREAM 的理论带宽**: 通道数从 dmidecode 的内存条 Locator 名称里辨认（如 `ChannelA-DIMM0`）。不少机型（如编号是 `A1..A16 / B1..B16` 的）不含通道名，这时算不出理论带宽，结论是"只记录实测值"——不得编造理论值；这类机型按实际通道数配置 `test_packages.stream_channels`。理论带宽按**实际运行频率**（Configured Memory Speed）计算，同一通道插两条内存时频率会被调低，按标称频率算会虚高。数组规模写进源码（1 亿个元素）后再编译，保证每个数组都远大于 CPU 三级缓存，否则结果虚高。
+
+> **测试目录建不出来**: 测试步骤以部署用户身份在 `toolkit_dir` / `result_dir` / `log_dir` 里放源码、编译、写结果。目录建不出来时后面每一步都会失败，真正的原因被"上传失败"盖住，所以统一走 `BaseStep._ensure_remote_dirs()`，建不出来就直接报清是哪个目录、以哪个用户的身份、为什么。以非 root 用户跑测试时，`work_dir` 必须是对该用户可写的目录。
+
+> **常见坑 5（读回大日志时命令不返回）**: 2026-12-23，gpu_burn 跑完 900 秒后用 `cat` 读回 6.5 MB 的日志（约 2 万行 `\r` 分隔的进度），`cat` 一直不返回，只能 Ctrl+C。根因在 `SSHConnection.execute()`：先 `recv_exit_status()` 再 `stdout.read()`。输出超过 SSH 通道窗口（paramiko 默认 2 MB）时对端被写满，发不出后面的数据，也不发退出码，两边互相等待。此前没有暴露，是因为从未有单条命令的输出超过 2 MB。修复原则：远程命令一律先读完 stdout / stderr（两个流同时读，否则 stderr 写满窗口同样会卡住 stdout），再取退出码（`_read_command_output`）；超时含义保持为"等待期间多长时间没有数据"（原则24，2026-12-23）。
+
+> **常见坑 6（预编译的测试程序与节点的 CUDA 版本不一致）**: `cublasMatmulBench` 是预编译程序，原来只有按 CUDA 12 编译的一份（`packages/cublasMatmulBench`），需要 `libcublasLt.so.12`。节点上只装了 CUDA 13 时，8 张卡 × 8 种精度各报一次 `error while loading shared libraries: libcublasLt.so.12`，带 `-p=0` 的重试同样无效，最后只给出"N 项没有算力结果"（2026-12-23，A100 + CUDA 13.0）。现在的做法分三层：`(1)` 程序按主版本各备一份，`cublasMatmulBench_cu12` 和 `cublasMatmulBench_cu13`（与前者是同一个工具、按 CUDA 13 重新编译的版本），步骤 40 先看节点上有哪些主版本的 cuBLAS 库，优先用一致的那份——CUDA 13 的节点直接用 cu13，不需要任何补丁；`(2)` 对应的那份缺失时用另一份，做法同 aicloud-platform 的 `ensure_cuda12_compat`：缺的库先在节点上找同名库做软链接，找不到就把本地的 CUDA 12 运行库包（`packages/cuda12_compat-libs.tar.gz`，配置项 `test_packages.cublas_cuda12_compat`）解压到 `toolkit_dir/cuda12_compat`，运行时放在 `LD_LIBRARY_PATH` 最前面（新驱动可以直接运行 CUDA 12 的程序）；`(3)` 两份都不能用时直接报告缺什么，不再对每张卡逐个重试。库路径里始终带着本机 CUDA 的 `lib64`，因为程序依赖的 `libcublasLt.so.13` 多数机器上只在那个目录里。新程序多了一个预热参数 `-W`（默认 100 次），FP64 一次迭代要半秒左右，所以步骤 40 通过 `cublas_warmup`（默认 20）控制；老程序没有这个参数，步骤会在运行前查一次程序的帮助输出。同一轮还修了相邻的问题：A100 / A800 没有 FP8 Tensor Core，却照样测 FP8，结果每张卡都缺一项、整步判失败——测试项要按硬件能力取舍（规格表 `cublas_modes`），不支持的记为"不适用"。修复原则：预编译工具运行前先自检"能不能加载、支持哪些参数"，一次说清原因，不要让同一个错误在每一张卡、每一种参数上重复出现（原则25，2026-12-23）。
+
+> **读取大段输出不进日志**: 读内存信息、读测试日志是为了在控制机上解析，动辄上千行。用 `_read_remote_file()`，或给 `execute_on_host` 传 `log_output=False`。
+
+## 性能测试报告 step_47 (src/report/)
+
+步骤 47 汇总步骤 40~46 的结果，输出"实测值 / 理论值 / 实测与理论之比 / 验收线 / 结论"的对比报告，以及一份机器配置和"问题与建议"。目标机器通常不能联网，所以排版只依赖 Python 标准库，产物是 Markdown 和一份不引用任何外部资源的 HTML（浏览器打开可直接打印成 PDF）。
+
+```
+src/report/
+  hardware.py   采集哪些只读命令（lscpu / nvidia-smi / dmidecode / ibstat…）以及各自的解析
+  collect.py    从节点读回硬件信息和结果文件 → 采集目录（每台节点一个子目录）；打成 tar.gz；解包时拒绝越界路径
+  theory.py     理论值与验收线（取自 aicloud-platform 的 skills/tests/profiles/gpu_profiles.yaml）和各测试的理论公式
+  analyze.py    从一个节点的原始数据算出每一项的实测、理论、利用率、结论
+  customer.py   客户口径：实测值与参照数据（工具里记录的、指定的以前的测试数据，或本次报告里的其它节点）比较后重新判定结论（只支持 A100）
+  render.py     同时产出 Markdown 和 HTML；也可直接运行：python src/report/render.py <采集目录或 tar.gz> [-o 输出目录] [--audience internal|customer] [--baseline 以前的测试数据]
+```
+
+不能连接节点时，在节点上运行 `scripts/collect_hardware_information.sh` 手工采集（`set -u`；命令失败时在文件末尾记下 `##### EXIT CODE: n`，与步骤 47 的采集格式一致）。
+
+**采集失败不等于"查过了、没有"**。某条命令没有执行成功（文件里记有退出码）时，这一项按"未采集"处理，不参与任何推断。否则 `nvidia-smi` 没装或没权限会被解析成"没有 NVLink"、"没有显卡"，进而套用错误的理论值（例如把 A100 按 PCIe 计算）。命令执行成功而结果为空时才按实测处理。
+
+**采集与排版分离**。采集目录既是排版的输入，也是留档：目标机器上出不了报告时，把 `report/bundle_*.tar.gz` 拷到任意有 Python 的机器上重新生成。只有手工拷来的结果文件、没有采集目录时也能出报告（当作一个节点，显卡型号从日志里认，可附带一个 `hardware/` 目录）。
+
+**一台节点只用它自己的结果文件**。结果目录（`result_dir`）是多台节点共用、长期沿用的，节点改过主机名之后，旧主机名的结果文件还留在里面（2026-12-23 的 A100 节点：改名前的 `kworker-16-gpu`、`kworker-09-gpu` 的旧文件与本次的 `kworker-02-gpu` 并存）。同一个测试在一次运行里只产生一份结果文件，分析时读到两份就只能取其中一份，所以采集（`collect.collect_node`）和分析（`analyze.split_logs`）都只认文件名以本节点主机名结尾的文件，报告里写明忽略了多少个其它主机名的文件。"文件名里带主机名"由 `analyze.hostname_of` 识别，格式是 `<前缀>_<主机名>.log`（前缀：NCCL 原语 `all_reduce_perf` 等，可再带 `_ring` / `_tree`；`gpuburn_<档位>`；`stream` / `stream_summary`；`sysbench`；`cublas`），主机名里没有下划线。cuBLAS 的每卡原始文件是 `cublas_<模式>_gpu<N>[_retry]_<主机名>.log`，同样按主机名归属。2026-12-24 之前它不带主机名：`log_dir` 也是共用的，各节点并行测试时写进同一个文件，步骤 40 跑完从里面读回的算力可能是另一台节点的，汇总文件里的数值也就跟着错了。现在两种文件名都认，旧的不带主机名的原始文件只用来判断有没有缺库报错，数值仍以步骤 40 的汇总文件 `cublas_<主机名>.log` 为准。
+
+> **常见坑 1（旧主机名的结果文件被当成本次的）**: 2026-12-23，同一份采集数据里，GPU Burn 报告"GPU 1（28975 GFLOPS）、GPU 2~7（0 GFLOPS）、卡间偏差 80%"、NCCL alltoall 报告"低于验收线 2.1%，不达标"，而单看本次的日志，GPU Burn 是 8 张卡 140~146 TFLOPS、alltoall 是 216.37 GB/s（达标）。根因：结果目录里留着这台节点改名之前的两份旧文件（其中 GPU Burn 那份是一次 9 秒就被终止的测试），`analyze_gpuburn` 和 `analyze_nccl` 按文件名顺序遍历所有匹配的文件、后面的覆盖前面的，旧文件的文件名排在本次文件的后面；`_nccl_log` 在文件名不以本节点主机名结尾时还会放宽成"默认算法"照常识别；STREAM、sysbench 取的是"第一个匹配的文件"，同样取决于顺序。另外手工拷贝目录时，主机名原来取"文件名最后一段里出现最多的"，cuBLAS 的每卡重试文件（`…_retry.log`，每次运行有几十个）一多就把主机名认成了 `retry`。修复原则：同一个测试读到多份结果文件时按归属（文件名里的主机名）选择，不按遍历顺序；不知道归属的文件不能当作权威数据（原则26）。
+
+> **常见坑 2（实测值超过理论峰值）**: A100 上 cuBLAS 的 FP64（ddd）实测 19.4 TFLOPS，报告写"理论值 9.7 TFLOPS、占理论峰值的 200%、达标"。规格表里的 `theoretical_fp64_tflops: 9.7` 是向量的 FP64 峰值，而 cuBLAS 的 FP64 矩阵乘（以及 GPU Burn 的 `-d` 档）走 FP64 Tensor Core，A100 的峰值是 19.5 TFLOPS（参考项目同一份规格的 `tensor_core_performance` 里写着 "FP64 Tensor 19.5"）。实测是合理的，错的是理论值。修复原则：理论值按实测项实际使用的执行单元取；利用率超过 100% 时必须能解释，解释不了就先查理论值（原则27）。
+
+> **常见坑 3（"只记录"的指标里藏着异常，没有人看）**: 同一次报告里 STREAM 的 Triad 237.8 GB/s（理论值的 63%，告警），Copy、Scale 标为"只记录"，利用率分别写成 50%、26%，看不出是否合理。看原始日志才知道两件事：`(1)` Scale（97.8 GB/s）只有 Copy（188.7 GB/s）的一半，而两者读写的字节数完全相同、正常应当接近；`(2)` 各次运行的耗时相差好几倍（Copy 最快 8.5 ms、平均 39.7 ms），报告的是最快一次的数值，说明测试期间机器并不稳定。同时 Copy / Scale 与理论带宽的比值没有可比性（它们每个元素读 1 个写 1 个，Triad 读 2 个写 1 个；多数机器上 Copy、Scale 比 Triad 低 10%~20% 属正常）。现在：Copy / Scale / Add 改为和 Triad 比较；Scale 低于 Copy 的 85% 记为"告警"并写入"问题与建议"；任一内核的平均耗时超过最快一次的 2 倍时，在 Triad 一行写明并建议在机器空闲时复测。修复原则：不参与判定的指标也要做基本的一致性检查，测试过程不稳定要在报告里说出来，不能只留一个数（原则28）。
+
+**三类数据不能混用，报告里分别列出**（沿用参考项目的规定）：
+
+```
+实测值   结果文件里的数值，一个节点一个结果，不做跨节点平均
+理论值   厂商规格：算力为稠密非稀疏 TFLOPS；NVLink 取双向合计值的一半作为机内互联的单向带宽；
+         厂商没有公布的（如 hsh / hss 的峰值、A100 的 FP8）不推算，显示"无理论值"
+验收线   项目验收要求，判定的最高优先级；没有验收线时按利用率阈值判定，或只记录
+```
+
+理论公式同参考项目的 `nccl_theory.py`：单机 ring 类原语（all_reduce / all_gather / reduce_scatter）的总线带宽上限 ≈ 机内互联单向带宽；alltoall 的算法带宽上限 = 单向带宽 × P/(P-1)。
+
+**与参考项目不同的两处**，都是针对它暴露出的问题：`(1)` 参考项目的 `gpu_profiles.yaml` 文件头写 NVLink 带宽是单向值，而它的代码按双向值减半使用；这里以代码为准，并在报告里写明口径。`(2)` 读不到内存条信息时（dmidecode 需要根权限，不少机型或虚拟化环境下读不到；参考项目因此有 64 次 STREAM 都判为"理论值未知"），按 CPU 型号的平台规格估算内存通道数和速率（`theory.memory_platform`），报告里注明是估算；认不出的 CPU 仍然不给理论值。通道数和速率**各自**按"配置 > 节点上读到的 > 平台规格"取值：通道名认不出来时，仍然用读到的实际运行频率（2026-12-23 GIGABYTE G492 的 A100 节点：内存标称 3200 MT/s、实际运行在 2933 MT/s，用估算的 3200 会把理论带宽算高 9%，STREAM 的结论从"告警"变成"不达标"）。通道名除了 `ChannelA-DIMM0` 这种写法，也认 `DIMM_P0_A0` 这类"通道字母 + 槽位号"的命名；`A1~A16` 这种按序号编号的、`DIMM1` 这种不分通道的，视为没有通道信息。运行频率低于内存条的标称值也不一定是降频：EPYC 7003 每条通道插 2 根时平台规格就是 2933 MT/s（技嘉《Memory Population Guidelines for AMD EPYC 7003》），报告按这个规则说明（`theory.memory_speed_note`）；没有查过厂商文档的平台只提示"原因待查"，不下结论。
+
+> **判定用的数值**: NCCL 取各消息规格里最大的带宽（ring 类看总线带宽，alltoall 另看算法带宽）；GPU Burn 取每卡算力的平均值；cuBLAS 取各卡平均值，卡间偏差另行提示；STREAM 以 Triad 为准；利用率 = 实测 ÷ 理论，不截断（实测可以高于理论）。显式给出的验收线（如 all_reduce ≥ 230 GB/s）不达标记为"不达标"；参考项目里"低于验收线只提示"的 cuBLAS tc / GPU Burn tc 两处，沿用它的做法记为"告警"。
+
+**客户口径（`test_packages.report_audience: customer` 或 `--report-audience customer`）**的报告每项只列实测值和结论，不出现理论值、验收线和"仅记录"。理论值和验收线是内部数据；没有基准的项也不能只留一个数（原则28），所以每一项都必须有结论。结论由实测值与参照数据的差距得出：差距在容差内为达标，超过告警上限为不达标（容差在 `customer.TOLERANCES`，按数值的稳定程度分三类：cuBLAS 5% / 15%，带宽与通信类 10% / 20%）。参照数据的数值、差距和说明列都不写进报告；未达标的项只在"问题与建议"里写出与参照数据无关的原因（显卡报错、温度超限、测试过程不稳定等）。
+
+参照数据从哪里来，决定了被测节点和谁比：
+
+- **默认：工具里记录的参照数据**（`customer.RECORDED_BASELINES`）。A100 记录的是 2026-12-23 `kworker-02-gpu`、`kworker-23-gpu` 两次测试里各项的最佳值，单张显卡取最快的一张；数值就是 `customer.baseline_of` 对这两份 `bundle_*.tar.gz` 的输出。所以客户口径不需要别的参数，**一次只测一台节点也能出报告**，现场一台节点一份报告。STREAM、sysbench 的数值取决于 CPU 和内存的型号，被测机器的机型与记录时的不同，要用 `--report-baseline` 指定同一机型的测试数据。
+- **指定了以前的测试数据**（`--report-baseline` 或 `test_packages.report_baseline`，可以给多份）：每一项取其中各节点的最佳值，单张显卡取其中最快的，用它代替记录的那一份。被测的每台节点都与它比较，本次报告里的节点之间不再互相比较。
+- **参照数据里没有的项**（例如后来新增的测试项）：以本次报告里的其它节点为参照（每一项取各节点的最佳值），只有一台节点有这一项的结果时不做差距判定。记录按 `analyze.py` 给出的项目名匹配，项目名改了记录就对不上，`tests/test_report.py` 里有一项检查这一点，改名时要同步更新记录。
+
+与理论值无关的检查（GPU Burn 的每卡结论和温度、STREAM 各次运行是否稳定、Scale 与 Copy 是否接近、sysbench 的多线程扩展效率）在两种口径下都保留。几条约束：
+
+- **只支持 A100**，被测节点和参照数据都要求是 A100。不同型号之间的数值没有可比性。条件不满足时步骤 47 直接失败并保留原始数据包，**不退回内部口径**：悄悄换回内部口径，一份带理论值和验收线的报告就可能被当成客户报告发出去。
+- **版式以客户报告的模板为准**。每一项只有实测值和结论；没有运行、不适用的项不列；NCCL 只列总线带宽；STREAM 的 Copy、Scale、Add、Triad 四个内核都列出来，并在表后说明它们之间带宽差别的由来。列哪些条目由 `customer._listed` 决定，改动之前先确认客户那边需要的样式。
+- **结论要在所有节点分析完之后一起算**。内部口径是逐台节点独立判定的；客户口径的参照来自其它数据，所以在全部节点分析完之后由 `customer.apply` 统一重新判定，`render.py` 只负责更换表头和口径说明。
+- **新增测试项时要同时定出客户口径的判法**。`customer.apply` 发现还有判不出的行（即内部口径里的"仅记录"）会报错，不出报告。
+
+> **常见坑 4（一张偏慢的显卡牵连别的节点）**: 客户口径的初版把所有节点的显卡放在一起找出"比最快的慢"的卡，再把结论写到当时正在处理的那台节点上。结果一台节点里的一张慢卡，让另一台节点的同一项也被判成不达标。根因：比较用的基准（最快的显卡）和结论的归属（这张卡所在的节点）混在了一起。修复原则：跨节点比较得出的基准可以共用，结论只落在产生它的那台节点上（原则26 的延伸）。
+
+## test_packages 目录配置 (config_loader.py → step 40~46)
+
+`versions.yaml` 的 `test_packages` 里路径分两类，不能混：
+
+```
+节点侧路径: work_dir / build_dir / toolkit_dir / result_dir / log_dir
+            原样拼进节点命令执行；可写 ${work_dir} 这类占位符（引用 test_packages 里的字符串字段）
+控制机路径: packages_dir 及各包路径 (nccl / nccl_tests / gpu_burn / openmpi / cublas_bench)
+            本地上传用的文件；包路径相对于 packages_dir
+两类都支持相对路径，基于项目根目录解析
+```
+
+> **常见坑（节点上出现控制机路径）**: 日志里节点命令带着 `/Users/xxx/gpu-cluster-deploy/${work_dir}/test_run/toolkit`，并在客户节点上建出了这个目录。根因：`toolkit_dir: "${work_dir}/test_run/toolkit"` 不以 `/` 开头，被当成相对路径拼上控制机的项目根目录后原样发到节点；节点 shell 把 `${work_dir}` 展开成空串，实际建出 `.../gpu-cluster-deploy/test_run/...`；隧道 SFTP 不走 shell，拿到带字面量 `${work_dir}` 的路径找不到父目录而失败，回退到跳板机 scp 中转（走 shell，又被展开成空）所以显示"上传成功"。修复原则：占位符必须在 `isabs` 判断**之前**展开；引用了未配置的字段、或展开后残留 `$`，一律在加载配置时报错，不允许带着没解析的路径去连机器（原则19，2026-11-29）。
+
 ## BaseStep 生命周期 (base.py)
 
 ```
@@ -444,6 +752,16 @@ run() → pre_check → check_all_configured → execute → post_check
 ```
 
 > **skip_if_configured 机制**: `is_configured()` 返回 True 的节点会被跳过，不再执行。新步骤必须实现 `is_configured()` 才能受益。
+>
+> 只适用于"把节点配置到目标状态"的步骤。只读检查和每次都要跑的测试步骤必须设 `skip_if_configured = False`，否则会像 step 00、step 40 / 42 / 43 那样被整步跳过还报"成功"（"性能测试步骤"常见坑 4）。
+>
+> **只差重启的节点**: 配置已经全部写入、要重启才生效的步骤（如 step 35），`is_configured()` 照常返回 False，同时让 `waiting_for_reboot()` 返回 True。step 99 据此把这类节点记成"等待重启"的告警，而不是"未配置"的失败（原则29）。
+
+## 模块化执行框架 (deployment/)
+
+只在 `--new-cli` 模式下使用，`main.py --step / --phase` 的常规流程不经过它。它自建 BatchExecutor，批次不计入 main.py 收尾汇总。分类的权威来源是 `src/steps/__init__.py` 的 `STEP_METADATA`；`step_adapter.STEP_CATEGORY_MAP` 是给 `--new-cli` 用的另一张表。
+
+> **常见坑（步骤分类永远落到 CUSTOM，或被归成 SYSTEM）**: `get_step_category` 有三个叠加的问题：① 用 `startswith` 查表，`"step_2"` 排在 `"step_20"` 之前，step_10 / 18 / 20~28 / 34 全被归成 SYSTEM；② 调用方传的是 `BaseStep.step_id`（`"26"`），表里的键带 `step_` 前缀，真实步骤一个都匹配不上；③ 真实 ID 带前导零（`"06"`、`"00"`），表里的键不带（`"step_6"`、`"step_0"`）。修复原则：查表前先把 ID 归一化（补前缀、去前导零），再按完整键匹配；前缀匹配必须要求后面紧跟非数字（2026-12-01）。
 
 ## 关键数据模型 (models/cluster.py)
 
@@ -455,6 +773,7 @@ run() → pre_check → check_all_configured → execute → post_check
 | SSHKeyConfig | 免密: enabled/users/private_key/public_key |
 | TimeSyncConfig | 时间同步+DNS: server/timezone/dns_servers |
 | DeploymentConfig | 部署: parallel/max_workers/timeout/retry |
+| NetworkConfig | 网络: compute/storage/management 三段(compute/storage 的带宽测试参数、interfaces、rdma_devices) + ib_write_bw + step 00 的 device_consistency_check + 旧格式 compute_nics/storage_nics/management_nics。`interfaces`/`rdma_devices`/`enabled` 和旧格式列表经 `has_network_config()`、`get_network_interfaces()` 被 step 34、step 45、IPResolver 消费；`skip_performance_test`、`skip_inter_host_test` 没有消费方。旧的 `nics`、`nic_rename` 两段及其模型已随 nic_mapper / nic_renamer 删除 |
 
 > **SSHKeyConfig.private_key / public_key 字段已定义但未使用**——当前源密钥由运行时从跳板机/本机获取，不来自配置文件。
 
@@ -572,3 +891,16 @@ run() → pre_check → check_all_configured → execute → post_check
 14. **破坏性开关的守卫必须在破坏动作之前且覆盖全部路径**: wipefs/dd/mkfs/mdadm create 这类不可逆操作的开关（如 format_disk=false）必须在进入清场流程前拦截，且单盘/RAID 等所有代码路径语义一致；"设备不干净"时先分层释放占用（挂载→LVM/dm→兜底强制移除）再清盘（来源：2026-09-11 step 06 事故）
 15. **"已配置"必须包含持续性保障**: 对依赖重启后重建的配置（RDMA 改名、开机自愈脚本、systemd unit），`is_configured` 只查当前结果不算完成——脚本/unit 的存在性属于目标状态的一部分，否则"手工/部分达成结果"的节点会被幂等跳过，重启后状态丢失（来源：2026-09-12 step 26 事故）
 16. **运行态改名必须有自愈来源**: 改名/改号类操作（RDMA 设备、网络接口）不要硬编码"当次发现的映射"，持久化脚本每次运行时按稳定锚点（如 IP 规划）重新推导目标——重启后枚举顺序变化、换卡、机型差异都不会破坏收敛；校验用正则前缀匹配而非与带后缀的实际值全等（`$2` 是 `mlx5_0/1`，与 `mlx5_0/` 永不相等）（来源：2026-09-12 step 26 事故）
+17. **配置读取方式必须与数据结构一致，读不到要显式暴露**: 配置对象是 dict 就用 `.get()`，是 dataclass 才用 `getattr()`——对 dict 做 getattr 会静默返回默认值，让显式配置（`keep.lock_version: true`）整体失效且无任何报错（step 16 锁定从未执行，2026-10-19 修复）。配套要求：阈值类常量（如 openssh 的 MIN_SAFE_VERSION）优先从 versions.yaml 读，类常量只做兜底；远程命令的 stderr/退出码必须落日志，不允许只靠"事后复检"反推成败（step 4 升级失败无日志可查）
+18. **"锁定当前状态"类步骤的校验锚点是运行态而非配置文件**: 内核锁定（step 16）这类"把当前运行状态固化"的步骤，`is_configured` 必须比较配置锚点与运行态（GRUB 锁定版本 == uname -r）——只看"配置写了没有"会在内核升级后放过不一致，重启回退旧内核导致驱动模块加载失败（2026-10-19 修复）
+19. **要发到远端执行的配置值：先展开占位符再判绝对路径，解析不了就加载期报错**: `${work_dir}/x` 不以 `/` 开头，会被当成相对路径拼上控制机的项目根目录，然后原样发到客户节点执行。占位符必须在 `isabs` 判断之前展开；引用了未配置的字段、或展开后残留 `$`，一律报错。这是原则11"新配置语法必须有消费方"在取值层面的延伸（来源：2026-11-29 `${work_dir}` 把控制机路径写到客户节点上）
+20. **检查类步骤要满足三条：能跑、不冤枉健康集群、失败必有原因**: 只读检查和每次都要跑的测试步骤设 `skip_if_configured = False`，否则被幂等机制整步跳过（原则10 的另一面）——"工具已安装 / 产物已存在"不等于"这次已经检查或测试过"（2026-12-22 step 40 / 42 / 43 补充）；判定用的启发式规则必须拿真实集群验证，不能把正常拓扑（rail 卡之外另有单独编号的卡）判成异常；每条差异/告警落日志，只报"失败"等于没报（来源：2026-12-01 step_00 激活后连续暴露的三个问题）
+21. **解析外部命令输出的代码，必须拿真实输出写过测试**: nvidia-smi 的 PCI 地址形态、`nvlink --status` 的输出、各内核的 rate 文本，都和代码注释里写的"典型格式"不一样。照想象中的格式写解析不会报错，只是永远读不到数据；而这类失败在日志里表现为"设备没有 NUMA 节点 / 没有 NVLink"，很像真故障。不确定格式时去节点上只读看一眼，或参考 aicloud-platform 里已经在真实集群上跑过的实现（来源：2026-12-01 gpu_topo_checker 两个解析 bug）
+22. **远程命令没执行（建连失败）不能当成执行结果处理**: `exit_code=-1` 且 stderr 是"无法建立SSH连接"表示命令根本没跑，和"命令跑了但输出为空/失败"是两回事。凡是根据输出做推断的代码（有没有 GPU、文件在不在）必须先区分这两种情况，否则会把连接问题误报成业务结论；建连失败的原因要跟着结果走并落部署日志（来源：2026-12-11 step 41 的"无GPU，跳过测试"）
+23. **测试的成败以输出里的有效数据为准，并由各分项汇总结算**: 退出码为 0 不代表得到了可用的结果（程序可能带着报错结束、输出残缺），所以每个测试步骤都要写明"怎样算有结果"，再由所有分项的结果汇总结算成败，不能在函数末尾写死成功。解析外部输出时，列的含义从输出自身的表头读，不按固定位置取数（来源：2026-12-22 step 42 恒返回成功、NCCL 结果表列数随原语变化）
+24. **远程命令先读完输出、再取退出码**: `exec_command` 之后先 `recv_exit_status()` 再读输出，输出一旦超过 SSH 通道窗口（paramiko 默认 2 MB）就会和对端互相等待，命令永远不返回；stdout 和 stderr 还必须同时读。任何新写"执行命令"的代码都要走 `SSHConnection._read_command_output()`（来源：2026-12-23 GPU Burn 读回 6.5 MB 日志卡死）
+25. **预编译的工具在运行前先自检"能不能加载、支持什么"**: 二进制依赖的库、所需的架构、硬件是否支持某种参数，都应当在循环之外检查一次并把原因说清；否则同一个错误会在每张卡、每种参数上重复出现，真正的原因淹没在上百条相同的告警里。预编译工具自带的运行库可以作为离线环境的补充来源，但要配置化、放在工具目录里，不改动节点的系统库（来源：2026-12-23 cublasMatmulBench 在 CUDA 13 节点上缺 libcublasLt.so.12、A100 误测 FP8）
+26. **同一个测试读到多份结果文件时，按归属选择，不按遍历顺序**: 共用的结果目录里同时有不同节点、不同时期的文件；"最后遍历到的"或"最先遍历到的"都不是归属规则，顺序一变结论就变。用文件名里的事实（主机名）判断归属，采集和分析两头都做；不带主机名、认不出归属的文件（如 2026-12-24 之前 cuBLAS 的每卡原始文件）不能当作权威数据（来源：2026-12-23 节点改名前的旧文件把本次的 GPU Burn、NCCL 结果覆盖）。测试步骤在共用目录里边写边读的临时文件同理，文件名里要带主机名，否则各节点并行时读到的是别人写的数值（来源：2026-12-24 步骤 40 的每卡日志，两台节点同时测试时一台读到了另一台的算力）
+27. **实测值超过理论峰值，先怀疑理论值取错**: 理论值要按实测项实际使用的执行单元取（FP64 矩阵乘走 FP64 Tensor Core，不是向量峰值），不能用另一条路径的峰值；利用率超过 100% 时必须能解释（来源：2026-12-23 A100 cuBLAS FP64 "占理论峰值 200%"）
+28. **不参与判定的指标也要做一致性检查，测试过程不稳定要在报告里说明**: 只记录的指标（STREAM 的 Copy / Scale、各卡的明细）不能只放一个数：和同类的指标明显不一致（Scale 远低于 Copy）、多次运行的耗时相差好几倍，都要在报告里指出来并给出下一步建议；否则看报告的人无从判断数值是否可信（来源：2026-12-23 A100 节点 STREAM 运行不稳定）
+29. **需要重启才生效的配置，把"已写入"和"已生效"分开判断，生效与否看运行态**: `is_configured()` 只在配置真正生效时返回 True；配置已全部写入、只差一次重启时，步骤算成功并提示需要重启，`waiting_for_reboot()` 返回 True，step 99 把这种节点记为告警而不是失败。"生效"要核对运行态（实际预留的内存、抓取内核是否加载、服务是否在运行），不能看启动参数或配置文件里的字样——`crashkernel=1G-:0M` 写在参数里但一个字节也没有预留（来源：2026-12-23 step 35；aicloud-platform 在 DGX 出厂镜像上的假成功）

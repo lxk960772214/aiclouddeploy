@@ -28,6 +28,8 @@ class Step0DeviceCheck(BaseStep):
     requires_sudo = False
     supports_batch = False
     timeout = 300
+    # 这是只读检查，没有"已配置"状态；不关掉的话会被基类的幂等检查整步跳过
+    skip_if_configured = False
 
     def __init__(self, config, ssh_manager, batch_executor=None, logger=None, device_check_config: Optional[DeviceCheckConfig] = None, versions=None):
         """
@@ -42,7 +44,9 @@ class Step0DeviceCheck(BaseStep):
             versions: 版本配置
         """
         super().__init__(config, ssh_manager, batch_executor, logger, versions)
-        self.device_check_config = device_check_config or DeviceCheckConfig()
+        # 优先用显式传入的，其次用 cluster.yaml 的 network.device_consistency_check，都没有才用内置默认值
+        configured = getattr(getattr(config, "network", None), "device_consistency_check", None)
+        self.device_check_config = device_check_config or configured or DeviceCheckConfig()
 
     def execute(self, hosts: List[str]) -> StepResult:
         """执行设备一致性检查"""
@@ -101,9 +105,10 @@ class Step0DeviceCheck(BaseStep):
 
         elif report.overall_level == ConsistencyLevel.INCONSISTENT:
             warnings.append(f"设备一致性问题: 发现 {report.difference_count} 个差异")
-            for diff in report.differences[:5]:  # 只显示前5个
+            for diff in report.differences:
                 warnings.append(
                     f"  - {diff.device_type.value} 设备 {diff.device_name}: {diff.details}"
+                    f" (节点: {', '.join(diff.affected_nodes)})"
                 )
 
         elif report.overall_level == ConsistencyLevel.WARNING:
@@ -129,6 +134,12 @@ class Step0DeviceCheck(BaseStep):
         self.logger.info(f"  GPU拓扑一致: {topo_comparison.get('consistent_gpu_count', 'N/A')}")
         self.logger.info("=" * 60)
 
+        # 差异明细和告警必须落日志：只报"失败"不给原因，现场无从排查
+        for warning in warnings:
+            self.logger.warning(warning)
+        for error in errors:
+            self.logger.error(error)
+
         # 9. 根据容忍级别决定是否继续
         tolerance = self.device_check_config.tolerance_level
         should_fail = False
@@ -139,6 +150,10 @@ class Step0DeviceCheck(BaseStep):
             should_fail = report.overall_level in [ConsistencyLevel.CRITICAL, ConsistencyLevel.INCONSISTENT]
         else:  # lenient
             should_fail = report.overall_level == ConsistencyLevel.CRITICAL
+
+        # errors 里的"GPU 数量不一致"不参与设备一致性定级，但各节点 GPU 数量不同不能算通过
+        if errors:
+            should_fail = True
 
         if should_fail:
             return StepResult(
@@ -161,8 +176,7 @@ class Step0DeviceCheck(BaseStep):
         )
 
     def is_configured(self, host: str) -> tuple:
-        """
-        检查设备一致性检查是否已执行
+        """设备检查是只读检查，不存在"已配置"状态
 
         Args:
             host: 主机地址
@@ -170,12 +184,7 @@ class Step0DeviceCheck(BaseStep):
         Returns:
             tuple[bool, str]: (是否已配置, 检查详情)
         """
-        # 设备检查是一次性检查，检查报告文件是否存在
-        import glob
-        report_files = glob.glob("reports/device_check_*.md")
-        if report_files:
-            return True, "设备检查报告已存在"
-        return True, "设备检查（一次性检查，无持久配置）"
+        return False, "设备检查为只读检查，每次都执行"
 
     def post_check(self, hosts: List[str]) -> bool:
         """验证检查（本步骤不需要post_check）"""

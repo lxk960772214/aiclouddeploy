@@ -89,16 +89,21 @@ class TestPdshExecutor(unittest.TestCase):
         self.assertEqual(executor.ssh_port, 22)
 
     def test_build_pdsh_command(self):
-        """测试构建pdsh命令"""
+        """测试构建pdsh命令：返回（命令列表, 环境变量）"""
         executor = PdshExecutor(ssh_user="ubuntu")
-        cmd = executor._build_pdsh_command(
+        cmd, env = executor._build_pdsh_command(
             hosts=["host1", "host2"],
             command="echo test",
             sudo=False
         )
-        self.assertIn("pdsh", cmd)
+        # SSH 参数通过环境变量传给 pdsh，不拼在命令行里
+        self.assertIsInstance(cmd, list)
+        self.assertEqual(cmd[0], "pdsh")
         self.assertIn("ubuntu", cmd)
-        self.assertIn("echo test", cmd)
+        self.assertIn("host1,host2", cmd)
+        self.assertEqual(cmd[-1], "echo test")
+        self.assertIn("PDSH_SSH_ARGS", env)
+        self.assertIn("-p 22", env["PDSH_SSH_ARGS"])
 
 
 class TestBatchExecutor(unittest.TestCase):

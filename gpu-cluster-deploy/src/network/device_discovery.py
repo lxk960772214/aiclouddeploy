@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from models.device_check import (
-    DeviceInfo, DeviceType, NodeDeviceSnapshot
+    DeviceInfo, DeviceType, NodeDeviceSnapshot, normalize_pci_address
 )
 
 
@@ -196,7 +196,8 @@ class DeviceDiscovery:
                     device = DeviceInfo(
                         name=f"GPU{parts[0]}",
                         device_type=DeviceType.GPU,
-                        pci_address=parts[2] if len(parts) > 2 else None,
+                        # 归一成 sysfs 口径，下面才能按它读 NUMA 节点
+                        pci_address=normalize_pci_address(parts[2]) if len(parts) > 2 else None,
                         driver=parts[3] if len(parts) > 3 else None,
                         extra_info={"gpu_name": parts[1] if len(parts) > 1 else "Unknown"}
                     )

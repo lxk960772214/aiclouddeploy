@@ -5,12 +5,12 @@
 import unittest
 from unittest.mock import Mock, MagicMock, patch
 from dataclasses import asdict
+from types import SimpleNamespace
 
 from src.models.cluster import (
     NetworkConfig,
     NetworkTypeConfig,
     IBWriteBWConfig,
-    NICConfig
 )
 
 
@@ -112,18 +112,6 @@ class TestNetworkConfig(unittest.TestCase):
         self.assertEqual(config.storage_nics, ["eth2"])
         self.assertEqual(config.management_nics, ["eth3"])
 
-    def test_get_enabled_networks(self):
-        """测试获取启用的网络"""
-        config = NetworkConfig(
-            management=NetworkTypeConfig(description="管理网", enabled=True),
-            compute=NetworkTypeConfig(description="计算网", enabled=True),
-            storage=NetworkTypeConfig(description="存储网", enabled=False)
-        )
-        enabled = config.get_enabled_networks()
-        self.assertIn('management', enabled)
-        self.assertIn('compute', enabled)
-        self.assertNotIn('storage', enabled)
-
     def test_get_network_interfaces(self):
         """测试获取网络接口"""
         config = NetworkConfig(
@@ -178,6 +166,178 @@ class TestRDMADetector(unittest.TestCase):
         d = info.to_dict()
         self.assertEqual(d["device_name"], "mlx5_0")
         self.assertEqual(d["device_type"], "roce")
+
+    # ---- select_roce_devices：只选最快的 RoCE 网卡 ----
+
+    class _FakeSSH:
+        """按命令内容返回预置输出的假 SSH 管理器"""
+
+        def __init__(self, outputs, fail_info_cmd=False):
+            self.outputs = outputs
+            self.fail_info_cmd = fail_info_cmd
+
+        def execute_on_host(self, host, command, **kwargs):
+            if self.fail_info_cmd and "link_layer" in command:
+                return SimpleNamespace(success=False, stdout="", stderr="", exit_code=1)
+            stdout = next((v for k, v in self.outputs.items() if k in command), "")
+            return SimpleNamespace(success=True, stdout=stdout, stderr="", exit_code=0)
+
+    LS_CMD_KEY = "/sys/class/infiniband/ 2>/dev/null"
+    INFO_CMD_KEY = '"$p/link_layer"'
+
+    @staticmethod
+    def _info_lines(*rows):
+        """把 (设备, link_layer, rate, state) 拼成 DEVICES_INFO_CMD 的输出格式（单端口设备）"""
+        return "\n".join(f"{r[0]}|1|{r[1]}|{r[3]}|{r[2]}|sysfs" for r in rows)
+
+    def _detector_with(self, *rows):
+        names = "".join(f"{r[0]}\n" for r in rows)
+        return self.RDMADetector(self._FakeSSH({
+            self.LS_CMD_KEY: names,
+            self.INFO_CMD_KEY: self._info_lines(*rows),
+        }))
+
+    def test_parse_rate_gbps_kernel_formats(self):
+        """兼容 ibstat 的纯数字和各内核的 sysfs rate 文本；有 Max 行时取 Max"""
+        parse = self.RDMADetector.parse_rate_gbps
+        self.assertEqual(parse("200"), 200.0)                 # ibstat
+        self.assertEqual(parse("200 Gb/sec (4X HDR)"), 200.0)   # 旧内核
+        self.assertEqual(parse("400 GbE (4X NDR)"), 400.0)       # 新内核 RoCE
+        self.assertEqual(parse("200 Gbps (4X HDR)"), 200.0)      # 新内核 IB
+        self.assertEqual(parse("Max: 400 GbE (4X NDR);Active: 200 GbE (2X HDR);"), 400.0)
+        self.assertIsNone(parse(""))
+        self.assertIsNone(parse("unknown"))
+
+    def test_select_fastest_roce_devices_ibstat_rate(self):
+        """ibstat 主源的纯数字速率：统计行里显示成 Gbps"""
+        detector = self.RDMADetector(self._FakeSSH({
+            self.LS_CMD_KEY: "mlx5_00\nmlx5_01\n",
+            self.INFO_CMD_KEY: "mlx5_00|1|Ethernet|4: ACTIVE|200|ibstat\n"
+                               "mlx5_01|1|Ethernet|4: ACTIVE|200|ibstat\n",
+        }))
+
+        selected, report = detector.select_roce_devices("node033")
+
+        self.assertEqual(selected, ["mlx5_00", "mlx5_01"])
+        self.assertEqual(report["groups"][0]["rate_gbps"], 200.0)
+        self.assertIn("RoCE 网卡统计: 200 Gbps × 2", self.RDMADetector.format_roce_summary(report))
+
+    def test_select_fastest_roce_devices_multiport(self):
+        """多端口设备按速率最高的 RoCE 口算"""
+        detector = self.RDMADetector(self._FakeSSH({
+            self.LS_CMD_KEY: "mlx5_0\nmlx5_1\n",
+            self.INFO_CMD_KEY: "\n".join([
+                "mlx5_0|1|Ethernet|2: INIT|25|ibstat",      # 口 1 没起来，速率低
+                "mlx5_0|2|Ethernet|4: ACTIVE|200|ibstat",   # 口 2 才是在用的
+                "mlx5_1|1|Ethernet|4: ACTIVE|100|ibstat",
+                "mlx5_1|2|Ethernet|2: INIT|10|ibstat",
+            ]),
+        }))
+
+        selected, report = detector.select_roce_devices("node01")
+
+        # mlx5_0 按口 2 的 200 算，mlx5_1 只有 100，不纳入测试
+        self.assertEqual(selected, ["mlx5_0"])
+        self.assertEqual(report["fastest_rate_gbps"], 200.0)
+        self.assertEqual([(g["rate_gbps"], g["count"]) for g in report["groups"]], [(200.0, 1), (100.0, 1)])
+        self.assertEqual([e["device"] for e in report["excluded"]], ["mlx5_1"])
+
+    def test_select_fastest_roce_devices_mixed_speed(self):
+        """混速时只选最快的一类，其余 RoCE 网卡列为未纳入"""
+        rows = [(f"mlx5_{i}", "Ethernet", "400 GbE (4X NDR)", "4: ACTIVE") for i in range(8)]
+        rows += [("mlx5_8", "Ethernet", "200 GbE (2X HDR)", "4: ACTIVE"),
+                 ("mlx5_9", "Ethernet", "200 GbE (2X HDR)", "2: INIT")]
+        detector = self._detector_with(*rows)
+
+        selected, report = detector.select_roce_devices("node01")
+
+        self.assertEqual(selected, [f"mlx5_{i}" for i in range(8)])
+        self.assertEqual(report["fastest_rate_gbps"], 400.0)
+        self.assertIsNone(report["fallback"])
+        self.assertEqual([(g["rate_gbps"], g["count"]) for g in report["groups"]], [(400.0, 8), (200.0, 2)])
+        self.assertEqual(report["dominant_rate_gbps"], 400.0)
+        self.assertEqual(report["dominant_count"], 8)
+        self.assertEqual([e["device"] for e in report["excluded"]], ["mlx5_8", "mlx5_9"])
+
+        summary = self.RDMADetector.format_roce_summary(report)
+        self.assertIn("RoCE 网卡统计: 400 GbE × 8, 200 GbE × 2", summary)
+        self.assertIn("数量最多的一类: 400 GbE × 8", summary)
+        self.assertIn("本次只测最快的 400 GbE 共 8 块", summary)
+        self.assertIn("未纳入: mlx5_8, mlx5_9", summary)
+
+    def test_select_fastest_roce_devices_same_speed(self):
+        """全部同速（现场实测格式）时全部选中，并报告数量"""
+        rows = [(f"mlx5_{i:02d}", "Ethernet", "200 Gb/sec (4X HDR)", "4: ACTIVE") for i in range(8)]
+        rows.append(("mlx5_14", "Ethernet", "200 Gb/sec (4X HDR)", "4: ACTIVE"))
+        detector = self._detector_with(*rows)
+
+        selected, report = detector.select_roce_devices("node033")
+
+        self.assertEqual(len(selected), 9)
+        self.assertEqual(report["dominant_count"], 9)
+        self.assertEqual(report["excluded"], [])
+        summary = self.RDMADetector.format_roce_summary(report)
+        self.assertEqual(
+            summary,
+            "RoCE 网卡统计: 200 Gb/sec × 9；数量最多的一类: 200 Gb/sec × 9；本次只测最快的 200 Gb/sec 共 9 块")
+
+    def test_select_fastest_roce_devices_ignores_ib(self):
+        """InfiniBand 设备不参与 RoCE 筛选"""
+        detector = self._detector_with(
+            ("mlx5_0", "InfiniBand", "200 Gbps (4X HDR)", "4: ACTIVE"),
+            ("mlx5_1", "Ethernet", "200 GbE (2X HDR)", "4: ACTIVE"),
+        )
+
+        selected, report = detector.select_roce_devices("node01")
+
+        self.assertEqual(selected, ["mlx5_1"])
+        self.assertEqual([g["count"] for g in report["groups"]], [1])
+
+    def test_select_fastest_reports_dominant_group(self):
+        """最快的一类不一定是数量最多的一类：选最快的，报告数量最多的"""
+        rows = [("mlx5_8", "Ethernet", "400 GbE (4X NDR)", "4: ACTIVE"),
+                ("mlx5_9", "Ethernet", "400 GbE (4X NDR)", "4: ACTIVE")]
+        rows += [(f"mlx5_{i}", "Ethernet", "200 GbE (2X HDR)", "4: ACTIVE") for i in range(8)]
+        detector = self._detector_with(*rows)
+
+        selected, report = detector.select_roce_devices("node01")
+
+        self.assertEqual(selected, ["mlx5_8", "mlx5_9"])
+        self.assertEqual(report["dominant_rate_gbps"], 200.0)
+        self.assertEqual(report["dominant_count"], 8)
+        summary = self.RDMADetector.format_roce_summary(report)
+        self.assertIn("数量最多的一类: 200 GbE × 8", summary)
+        self.assertIn("本次只测最快的 400 GbE 共 2 块", summary)
+
+    def test_select_fastest_falls_back_without_roce(self):
+        """没有 RoCE 设备（纯 IB 集群）时保持原行为：所有设备都测"""
+        detector = self._detector_with(
+            ("mlx5_0", "InfiniBand", "200 Gbps (4X HDR)", "4: ACTIVE"),
+            ("mlx5_1", "InfiniBand", "200 Gbps (4X HDR)", "4: ACTIVE"),
+        )
+
+        selected, report = detector.select_roce_devices("node01")
+
+        self.assertEqual(selected, ["mlx5_0", "mlx5_1"])
+        self.assertEqual(report["fallback"], "no_roce")
+        self.assertIn("全部纳入测试", self.RDMADetector.format_roce_summary(report))
+
+    def test_select_fastest_falls_back_when_info_unavailable(self):
+        """设备信息读不到时不能把设备筛没，退回全部设备"""
+        ssh = self._FakeSSH(
+            {self.LS_CMD_KEY: "mlx5_0\nmlx5_1\n"}, fail_info_cmd=True)
+        detector = self.RDMADetector(ssh)
+
+        selected, report = detector.select_roce_devices("node01")
+
+        self.assertEqual(selected, ["mlx5_0", "mlx5_1"])
+        self.assertEqual(report["fallback"], "no_roce")
+
+    def test_select_fastest_without_ssh_manager(self):
+        """没有 SSH 管理器时不返回任何设备"""
+        selected, report = self.RDMADetector().select_roce_devices("node01")
+        self.assertEqual(selected, [])
+        self.assertEqual(report["total_rdma"], 0)
 
 
 class TestIBWriteBWTester(unittest.TestCase):

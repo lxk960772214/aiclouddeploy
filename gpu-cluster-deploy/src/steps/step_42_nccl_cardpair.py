@@ -7,6 +7,9 @@
 import os
 from typing import List, Optional, Dict, Any
 from src.steps.base import BaseStep, StepResult, StepStatus
+from src.utils import bench_parsers as bench
+
+SLOW_PAIR_PERCENT = 60  # 平均带宽不到最快配对的这个百分比，提示为慢配对
 
 
 class NCCLCardPairTest(BaseStep):
@@ -18,6 +21,7 @@ class NCCLCardPairTest(BaseStep):
     requires_sudo = False
     supports_batch = True
     timeout = 600
+    skip_if_configured = False  # 测试步骤: 始终运行, 不因测试工具已存在而跳过
 
     def _get_cuda_home(self, host: str) -> str:
         """获取CUDA安装路径，优先使用/usr/local/cuda符号链接，若无效则查找cuda-版本目录"""
@@ -59,6 +63,7 @@ class NCCLCardPairTest(BaseStep):
         """获取GPU数量"""
         count_cmd = "nvidia-smi --query-gpu=count --format=csv,noheader | head -1"
         result = self.execute_on_host(host, count_cmd)
+        self._assert_connected(host, result)
         if result.get("success"):
             return int(result.get("stdout", "0").strip())
         return 0
@@ -87,7 +92,7 @@ class NCCLCardPairTest(BaseStep):
             return {"success": False, "error": "NCCL-tests工具不存在，请先运行步骤41"}
 
         # 3. 创建结果目录
-        self.execute_on_host(host, f"mkdir -p {result_dir}")
+        self._ensure_remote_dirs(host, result_dir)
 
         # 4. 生成配对列表（相邻卡配对 + 首尾配对）
         pairs = []
@@ -110,21 +115,33 @@ class NCCLCardPairTest(BaseStep):
             self.logger.info(f"[{host}] 测试配对 GPU {pair}...")
 
             # 使用CUDA_VISIBLE_DEVICES隔离测试GPU
-            test_cmd = f"{env_cmd} && CUDA_VISIBLE_DEVICES={pair} {toolkit_dir}/nccl-tests-master/build/all_reduce_perf -b 8 -e 1G -f 2 -g 2 > {result_dir}/all_reduce_perf_pair_{pair}_{hostname}.log 2>&1"
-            test_result = self.execute_on_host(host, test_cmd, timeout=60)
+            log_file = f"{result_dir}/all_reduce_perf_pair_{pair}_{hostname}.log"
+            test_cmd = f"{env_cmd} && CUDA_VISIBLE_DEVICES={pair} {toolkit_dir}/nccl-tests-master/build/all_reduce_perf -b 8 -e 1G -f 2 -g 2 > {log_file} 2>&1"
+            test_result = self.execute_on_host(host, test_cmd, timeout=600)
+            self._assert_connected(host, test_result)
 
-            if test_result.get("success"):
-                # 读取结果摘要
-                read_cmd = f"tail -5 {result_dir}/all_reduce_perf_pair_{pair}_{hostname}.log"
-                summary_result = self.execute_on_host(host, read_cmd)
-                summary = summary_result.get("stdout", "")
-                self.logger.info(f"[{host}] GPU {pair} 测试完成")
-                test_results[pair] = {"success": True, "summary": summary}
+            parsed = bench.parse_nccl_tests_log(self._read_remote_file(host, log_file))
+            # 程序正常退出且结果表完整才算有结果
+            ok = bool(test_result.get("success")) and bool(parsed.get("valid"))
+            if ok:
+                out_of_place = parsed["sections"].get("out-of-place", {})
+                self.logger.info(f"[{host}] GPU {pair} 测试完成，平均总线带宽 {parsed.get('avg_busbw')} GB/s，"
+                                 f"最大 {out_of_place.get('max_busbw_gbs')} GB/s")
             else:
-                self.logger.error(f"[{host}] GPU {pair} 测试失败")
-                test_results[pair] = {"success": False}
+                self.logger.error(f"[{host}] GPU {pair} 测试没有得到有效结果")
+                for line in parsed.get("errors", [])[:5]:
+                    self.logger.error(f"[{host}]   {line}")
+            test_results[pair] = {"success": ok, "avg_busbw": parsed.get("avg_busbw")}
 
-        return {"success": True, "gpu_count": gpu_count, "pairs": test_results}
+        # 各卡对之间横向对比：明显低于最快那一对的，提示检查这两张卡之间的互联
+        bandwidths = {pair: r["avg_busbw"] for pair, r in test_results.items() if r.get("avg_busbw")}
+        slow_pairs = bench.outlier_cards(bandwidths, 100 - SLOW_PAIR_PERCENT)
+        for pair, value in slow_pairs.items():
+            self.logger.warning(f"[{host}] GPU 对 {pair} 的平均总线带宽 {value} GB/s，不到最快那一对的 "
+                                f"{SLOW_PAIR_PERCENT}%，建议检查这两张卡之间的互联")
+
+        return {"success": all(r.get("success") for r in test_results.values()),
+                "gpu_count": gpu_count, "pairs": test_results, "slow_pairs": list(slow_pairs)}
 
     def execute(self, hosts: List[str]) -> StepResult:
         """执行显卡两两配对测试"""

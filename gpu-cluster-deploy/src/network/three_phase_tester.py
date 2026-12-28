@@ -22,6 +22,10 @@ class TestPhase(Enum):
     ROUND_2 = "round2"  # 错位配对
     ROUND_3 = "round3"  # 异常定位
 
+    def __str__(self):
+        # 日志/报告里直接打印时显示 round1，而不是 TestPhase.ROUND_1
+        return self.value
+
 
 class DeviceStatus(Enum):
     """设备状态"""
@@ -29,6 +33,9 @@ class DeviceStatus(Enum):
     ABNORMAL = "abnormal"
     SUSPECTED = "suspected"
     UNKNOWN = "unknown"
+
+    def __str__(self):
+        return self.value
 
 
 @dataclass
@@ -44,7 +51,8 @@ class HostDevices:
             "hostname": self.hostname,
             "ip": self.ip,
             "devices": self.devices,
-            "device_status": {k: str(v) for k, v in self.device_status.items()}
+            "device_status": {k: v.value if isinstance(v, DeviceStatus) else str(v)
+                              for k, v in self.device_status.items()}
         }
 
 
@@ -63,7 +71,7 @@ class TestPair:
             "client_host": self.client_host,
             "server_device": self.server_device,
             "client_device": self.client_device,
-            "phase": str(self.phase)
+            "phase": self.phase.value if isinstance(self.phase, TestPhase) else str(self.phase)
         }
 
 
@@ -78,7 +86,7 @@ class PhaseResult:
 
     def to_dict(self) -> Dict:
         return {
-            "phase": str(self.phase),
+            "phase": self.phase.value if isinstance(self.phase, TestPhase) else str(self.phase),
             "pairs": [p.to_dict() for p in self.pairs],
             "results": self.results,
             "abnormal_hosts": self.abnormal_hosts,

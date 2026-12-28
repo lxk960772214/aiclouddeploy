@@ -290,6 +290,34 @@ class TestStepAdapter:
         assert get_step_category("step_20") == ModuleCategory.NETWORK
         assert get_step_category("step_22") == ModuleCategory.GPU
 
+    def test_adapter_category_mapping_no_prefix_collision(self):
+        """回归：前缀匹配不能把 step_20 归到 step_2 那一类"""
+        from src.deployment.step_adapter import STEP_CATEGORY_MAP
+
+        # 映射表里每个完整 ID 都必须查到它自己登记的类别
+        for step_id, category in STEP_CATEGORY_MAP.items():
+            assert get_step_category(step_id) == category, step_id
+
+        # 带后缀的变体仍按前缀归类
+        assert get_step_category("step_6_disk_mount") == ModuleCategory.STORAGE
+        assert get_step_category("step_0d_ssh_key") == ModuleCategory.SECURITY
+
+        # 未登记的步骤
+        assert get_step_category("step_99") == ModuleCategory.CUSTOM
+
+    def test_adapter_category_real_step_ids(self):
+        """回归：调用方传的是真实的 BaseStep.step_id（带前导零、无 step_ 前缀），必须能归类"""
+        assert get_step_category("00") == ModuleCategory.SYSTEM
+        assert get_step_category("06") == ModuleCategory.STORAGE
+        assert get_step_category("0b") == ModuleCategory.NETWORK
+        assert get_step_category("0e") == ModuleCategory.SECURITY
+        assert get_step_category("02b") == ModuleCategory.SYSTEM
+        assert get_step_category("10") == ModuleCategory.SECURITY
+        assert get_step_category("18") == ModuleCategory.NETWORK
+        assert get_step_category("26") == ModuleCategory.NETWORK
+        assert get_step_category("34") == ModuleCategory.STORAGE
+        assert get_step_category("99") == ModuleCategory.CUSTOM
+
     def test_factory_create_adapter(self):
         """Test creating adapter via factory."""
         adapter = StepAdapterFactory.create_adapter(

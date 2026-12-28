@@ -203,25 +203,30 @@ class HostnameHosts(BaseStep):
             mkdir_cmd = f"mkdir -p {ssh_dir} && chown {deploy_user}:{deploy_user} {ssh_dir} && chmod 700 {ssh_dir}"
             self.execute_on_host(host, mkdir_cmd, sudo=True)
 
-            # 检查是否已有密钥
-            check_cmd = f"test -f {ssh_dir}/id_rsa && echo 'exists' || echo 'not_exists'"
-            check_result = self.execute_on_host(host, check_cmd, sudo=True)
+            # 查找节点上已有的密钥（任意类型），复用而不是另生成一套
+            find_key_cmd = (
+                f"for k in id_ed25519 id_rsa id_ecdsa; do "
+                f"test -f {ssh_dir}/$k && echo $k && break; done"
+            )
+            find_result = self.execute_on_host(host, find_key_cmd, sudo=True)
+            node_key_name = find_result.get("stdout", "").strip()
 
-            if "not_exists" in check_result.get("stdout", ""):
-                # 生成密钥对
-                gen_cmd = f'ssh-keygen -q -t rsa -N "" -f {ssh_dir}/id_rsa'
+            if not node_key_name:
+                # 没有任何密钥 → 生成新的 ed25519 密钥对
+                gen_cmd = f'ssh-keygen -q -t ed25519 -N "" -f {ssh_dir}/id_ed25519'
                 self.execute_on_host(host, gen_cmd, sudo=True)
                 # 设置属主
                 chown_cmd = f"chown -R {deploy_user}:{deploy_user} {ssh_dir}"
                 self.execute_on_host(host, chown_cmd, sudo=True)
-                self.logger.info(f"[{host}] 生成新SSH密钥对")
+                node_key_name = "id_ed25519"
+                self.logger.info(f"[{host}] 生成新SSH密钥对 (ed25519)")
 
             # 确保公钥存在
-            ensure_pubkey_cmd = f"test -f {ssh_dir}/id_rsa.pub || (ssh-keygen -y -f {ssh_dir}/id_rsa > {ssh_dir}/id_rsa.pub 2>/dev/null && chown {deploy_user}:{deploy_user} {ssh_dir}/id_rsa.pub)"
+            ensure_pubkey_cmd = f"test -f {ssh_dir}/{node_key_name}.pub || (ssh-keygen -y -f {ssh_dir}/{node_key_name} > {ssh_dir}/{node_key_name}.pub 2>/dev/null && chown {deploy_user}:{deploy_user} {ssh_dir}/{node_key_name}.pub)"
             self.execute_on_host(host, ensure_pubkey_cmd, sudo=True)
 
             # 收集公钥
-            get_pubkey_cmd = f"cat {ssh_dir}/id_rsa.pub"
+            get_pubkey_cmd = f"cat {ssh_dir}/{node_key_name}.pub"
             pubkey_result = self.execute_on_host(host, get_pubkey_cmd, sudo=True)
             pubkey = pubkey_result.get("stdout", "").strip()
             if pubkey and pubkey.startswith("ssh-"):
@@ -356,8 +361,11 @@ class HostnameHosts(BaseStep):
         if auth_result.get("stdout", "").strip() != "yes":
             return False, f"用户 {deploy_user} 的 authorized_keys 未配置"
 
-        # 检查私钥是否存在
-        check_key_cmd = f"test -f {ssh_dir}/id_rsa && echo 'yes' || echo 'no'"
+        # 检查私钥是否存在（文件名跟随密钥类型，不能只认 id_rsa）
+        check_key_cmd = (
+            f"(test -f {ssh_dir}/id_ed25519 || test -f {ssh_dir}/id_rsa || test -f {ssh_dir}/id_ecdsa) "
+            f"&& echo 'yes' || echo 'no'"
+        )
         key_result = self.execute_on_host(host, check_key_cmd, sudo=True)
         if key_result.get("stdout", "").strip() != "yes":
             return False, f"用户 {deploy_user} 的SSH私钥不存在"

@@ -42,6 +42,15 @@ def parse_args():
   # 预检查模式（不执行实际部署）
   python main.py --dry-run
 
+  # GPU Burn 的档位（不指定时只测 Tensor Core）
+  python main.py --step 44 --gpuburn-modes tc
+  python main.py --step 44 --gpuburn-modes dp --gpuburn-modes sp --gpuburn-modes tc
+
+  # 性能测试报告的客户口径（默认是内部口径，对照理论值和验收线）
+  python main.py --step 47 --report-audience customer
+  # 客户口径默认以工具里记录的 A100 参照数据为基准，只测一台节点也能出报告；要改用别的测试数据作参照时
+  python main.py --step 47 --report-audience customer --report-baseline report/bundle_xxx.tar.gz
+
   # 生成部署报告
   python main.py --report-only
 
@@ -101,6 +110,33 @@ def parse_args():
         "--report-only",
         action="store_true",
         help="只生成部署报告"
+    )
+
+    parser.add_argument(
+        "--gpuburn-modes",
+        action="append",
+        dest="gpuburn_modes",
+        choices=["dp", "sp", "tc"],
+        help="GPU Burn（步骤 44）要跑的档位，可多次指定：--gpuburn-modes tc 只测 Tensor Core，"
+             "--gpuburn-modes dp --gpuburn-modes sp --gpuburn-modes tc 三档都测。"
+             "不指定时用 versions.yaml 里的 test_packages.gpuburn_modes（不配置则三档都测）"
+    )
+
+    parser.add_argument(
+        "--report-audience",
+        choices=["internal", "customer"],
+        help="性能测试报告（步骤 47）写给谁看：internal 是内部口径，对照理论值和验收线；customer 是客户口径，"
+             "每项只列实测值和结论，结论由实测值与参照数据的差距得出（参照数据默认是工具里记录的 A100 测试结果，"
+             "可用 --report-baseline 换成别的；目前只支持 A100）。"
+             "不指定时用 versions.yaml 里的 test_packages.report_audience（不配置则用内部口径）"
+    )
+
+    parser.add_argument(
+        "--report-baseline",
+        action="append",
+        help="客户口径的参照数据：以前一次测试留下的数据（采集目录或 report/bundle_*.tar.gz），每一项取其中"
+             "各节点的最佳值。可重复指定，例如两台节点各自的采集包。"
+             "不指定时用 versions.yaml 里的 test_packages.report_baseline，都没有指定时用工具里记录的 A100 参照数据"
     )
 
     parser.add_argument(
@@ -169,6 +205,9 @@ def parse_args():
 
 class GPUClusterDeploy:
     """GPU集群部署主类"""
+
+    # --step 指定步骤执行时，这些步骤在日志器里归属的阶段编号（0~7 已被完整部署的阶段占用）
+    EXPLICIT_STEPS_PHASE = 8
 
     def __init__(self, config_dir: str = "config", log_level: str = "INFO", log_dir: str = "logs",
                  config_file: str = None, versions_file: str = None):
@@ -300,9 +339,9 @@ class GPUClusterDeploy:
         # 根据phase_id获取步骤 - 使用实际的步骤ID
         phase_steps = {
             0: ["00"],  # 设备检查
-            1: ["0d", "0e", "0f", "09", "01"],  # 初始化配置（SSH免密、禁密码、DNS、hosts、依赖）
+            1: ["0d", "0e", "0f", "0g", "09", "01"],  # 初始化配置（SSH免密、禁密码、DNS、节点代理、hosts、依赖）
             2: ["02", "02b", "03", "04"],  # 系统检查（内核、glibc、OpenSSH）
-            3: ["05", "06", "07", "08", "15", "16", "17", "18", "19"],  # 系统基础配置
+            3: ["05", "06", "07", "08", "15", "16", "17", "18", "19", "35"],  # 系统基础配置
             4: ["10", "12", "13"],  # 用户和权限配置
             5: ["20", "21", "22", "23", "24", "25", "26", "27", "28"],  # GPU和网络驱动
             6: ["29", "30", "34"],  # 高级配置
@@ -349,7 +388,10 @@ class GPUClusterDeploy:
 
     def run(self, phases: Optional[List[int]] = None,
             steps: Optional[List[str]] = None,
-            dry_run: bool = False) -> bool:
+            dry_run: bool = False,
+            gpuburn_modes: Optional[List[str]] = None,
+            report_audience: Optional[str] = None,
+            report_baseline: Optional[List[str]] = None) -> bool:
         """执行部署"""
         self.logger.info("=" * 60)
         self.logger.info("开始GPU集群环境部署")
@@ -358,6 +400,30 @@ class GPUClusterDeploy:
         # 加载配置
         if not self.load_config():
             return False
+
+        # 步骤 ID 写错不能静默放过，也没必要先连集群：步骤注册表是静态的，进 SSH 之前就能判断。
+        # run.sh 曾写 --step 0（实际 ID 是 00），什么都没执行却报"部署成功"
+        if steps:
+            from src.steps import STEP_MAP
+            unknown = [s for s in steps if s not in STEP_MAP]
+            if unknown:
+                self.logger.error(
+                    f"未知步骤 ID: {', '.join(unknown)}；可用: {', '.join(sorted(STEP_MAP))}")
+                return False
+
+        # 命令行指定的 GPU Burn 档位覆盖 versions.yaml。步骤在注册时读取版本配置，所以要放在注册之前
+        if gpuburn_modes:
+            self.versions.test_packages.gpuburn_modes = list(gpuburn_modes)
+            self.logger.info(f"GPU Burn 本次只跑这些档位（命令行指定）: {', '.join(gpuburn_modes)}")
+
+        # 报告口径同理：命令行的值覆盖 versions.yaml
+        if report_audience:
+            self.versions.test_packages.report_audience = report_audience
+            self.logger.info(f"性能测试报告（步骤 47）采用{'客户' if report_audience == 'customer' else '内部'}口径"
+                             f"（命令行指定）")
+        if report_baseline:      # 命令行给了参照数据就不用配置里的
+            self.versions.test_packages.report_baseline = list(report_baseline)
+            self.logger.info(f"性能测试报告（步骤 47）以 {len(report_baseline)} 份以前的测试数据为参照（命令行指定）")
 
         if dry_run:
             self.logger.info("[DRY-RUN] 预检查模式，不执行实际部署")
@@ -389,13 +455,16 @@ class GPUClusterDeploy:
         # 执行部署
         success = True
         if steps:
-            # 执行指定步骤
+            # 执行指定步骤（步骤 ID 已在进 SSH 之前校验过）
+            # 也归到一个阶段里：否则日志器找不到步骤的归属阶段，每步告警"没有关联的阶段"，
+            # 进度报告和 HTML 报告里也不会有这些步骤
+            self.logger.start_phase(self.EXPLICIT_STEPS_PHASE, "指定步骤执行")
             for step_id in steps:
-                if step_id in self.steps:
-                    result = self.steps[step_id].run(hosts)
-                    if not result.success:
-                        success = False
-                        break
+                result = self.steps[step_id].run(hosts)
+                if not result.success:
+                    success = False
+                    break
+            self.logger.end_phase(self.EXPLICIT_STEPS_PHASE, success)
         elif phases:
             # 执行指定阶段
             for phase_id in phases:
@@ -449,6 +518,9 @@ class GPUClusterDeploy:
         self.logger.save_progress_report()
         self.logger.generate_html_report()
 
+        # 运行结束汇总（拼在"部署成功/失败"之前，免去人工翻日志聚合执行摘要）
+        self._print_execution_summary()
+
         # 关闭连接
         self.ssh_manager.close_all()
 
@@ -465,6 +537,34 @@ class GPUClusterDeploy:
         self.logger.info("=" * 60)
 
         return success
+
+    def _print_execution_summary(self):
+        """运行结束时打印批量执行汇总：总项目数/成功/失败 + 分步骤 + 失败批次留样"""
+        if not self.batch_executor or not hasattr(self.batch_executor, 'get_run_stats'):
+            return
+        stats = self.batch_executor.get_run_stats()
+        if stats.get("commands", 0) == 0:
+            return
+
+        self.logger.info("-" * 60)
+        self.logger.info(
+            f"本次执行汇总: 批量命令 {stats['commands']} 条 | "
+            f"总项目 {stats['total']} | 成功 {stats['success']} | 失败 {stats['failed']}"
+        )
+        if stats.get("step_stats"):
+            self.logger.info("分步骤统计:")
+            for sid in sorted(stats["step_stats"].keys()):
+                s = stats["step_stats"][sid]
+                self.logger.info(
+                    f"  [{sid}] 命令 {s['commands']}, 总项目 {s['total']}, "
+                    f"成功 {s['success']}, 失败 {s['failed']}"
+                )
+        if stats.get("failed_batches"):
+            self.logger.info("失败批次明细:")
+            for fb in stats["failed_batches"]:
+                self.logger.warning(
+                    f"  [{fb['step']}] 失败主机 {', '.join(fb['failed_hosts'])}: {fb['command']}"
+                )
 
     def _print_config_summary(self):
         """打印配置摘要"""
@@ -515,7 +615,10 @@ def main():
     success = deploy.run(
         phases=args.phase,
         steps=args.step,
-        dry_run=args.dry_run
+        dry_run=args.dry_run,
+        gpuburn_modes=args.gpuburn_modes,
+        report_audience=args.report_audience,
+        report_baseline=args.report_baseline
     )
 
     return 0 if success else 1

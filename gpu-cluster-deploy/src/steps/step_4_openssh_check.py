@@ -16,8 +16,20 @@ class OpenSSHCheck(BaseStep):
     requires_sudo = False
     supports_batch = True
 
-    # 安全版本阈值
+    # 安全版本阈值（versions.yaml 的 openssh.min_version 未配置时的兜底值）
     MIN_SAFE_VERSION = "1:8.9p1-3ubuntu0.10"
+
+    def _min_safe_version(self) -> str:
+        """获取生效的安全版本阈值：优先取配置，兜底类常量
+
+        之前只读类常量，versions.yaml 里的 openssh.min_version 改了不生效。
+        """
+        if hasattr(self, 'versions') and self.versions:
+            openssh = getattr(self.versions, 'openssh', None)
+            configured = getattr(openssh, 'min_version', None) if openssh else None
+            if configured:
+                return configured
+        return self.MIN_SAFE_VERSION
 
     def _compare_versions(self, v1: str, v2: str) -> int:
         """比较版本号，返回 -1, 0, 1"""
@@ -52,6 +64,8 @@ class OpenSSHCheck(BaseStep):
 
     def execute(self, hosts: List[str]) -> StepResult:
         """执行OpenSSH版本检查"""
+        min_safe_version = self._min_safe_version()
+
         # 获取openssh-client版本
         cmd = "dpkg -l | grep 'openssh-client' | awk '{print $3}'"
         result = self.execute_batch(hosts, cmd, sudo=False)
@@ -66,7 +80,7 @@ class OpenSSHCheck(BaseStep):
                 ssh_versions[host] = version
 
                 # 比较版本
-                if version and self._compare_versions(version, self.MIN_SAFE_VERSION) >= 0:
+                if version and self._compare_versions(version, min_safe_version) >= 0:
                     safe_hosts.append(host)
                 else:
                     vulnerable_hosts.append(host)
@@ -75,11 +89,24 @@ class OpenSSHCheck(BaseStep):
                 vulnerable_hosts.append(host)
 
         # 如果有漏洞主机，尝试升级
-        if vulnerable_hosts and self.versions.openssh.auto_upgrade:
+        auto_upgrade = bool(
+            hasattr(self, 'versions') and self.versions
+            and getattr(self.versions.openssh, 'auto_upgrade', True)
+        )
+        if vulnerable_hosts and auto_upgrade:
             self.logger.warning(f"发现低版本OpenSSH主机: {vulnerable_hosts}，尝试升级...")
 
             upgrade_cmd = "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-client"
             upgrade_result = self.execute_batch(vulnerable_hosts, upgrade_cmd, sudo=True)
+
+            # 升级失败的真实原因（apt不通/镜像源不可达/需要代理）必须落日志，
+            # 否则只能看到"升级后仍存在漏洞"，定位不到根因
+            for host, res in upgrade_result.results.items():
+                if not res.success:
+                    self.logger.error(
+                        f"[{host}] openssh升级命令执行失败: exit={res.exit_code}, "
+                        f"stderr={res.stderr[:500] if res.stderr else '(空)'}"
+                    )
 
             # 重新检查
             recheck_cmd = "dpkg -l | grep 'openssh-client' | awk '{print $3}'"
@@ -88,9 +115,11 @@ class OpenSSHCheck(BaseStep):
             still_vulnerable = []
             for host, res in recheck_result.results.items():
                 if res.success:
-                    version = res.stdout.strip()
+                    # dpkg -l 可能输出多行（如 rc 状态残留包），必须取第一行，
+                    # 否则多行字符串进版本比较永远不相等
+                    version = res.stdout.strip().split('\n')[0] if res.stdout.strip() else ""
                     ssh_versions[host] = version
-                    if version and self._compare_versions(version, self.MIN_SAFE_VERSION) >= 0:
+                    if version and self._compare_versions(version, min_safe_version) >= 0:
                         safe_hosts.append(host)
                     else:
                         still_vulnerable.append(host)
@@ -140,7 +169,7 @@ class OpenSSHCheck(BaseStep):
         result = self.execute_on_host(host, "dpkg -l | grep 'openssh-client' | awk '{print $3}'", sudo=False)
         if result.get("success"):
             version = result.get("stdout", "").strip().split('\n')[0]
-            if version and self._compare_versions(version, self.MIN_SAFE_VERSION) >= 0:
+            if version and self._compare_versions(version, self._min_safe_version()) >= 0:
                 return True, f"OpenSSH版本安全: {version}"
             else:
                 return False, f"OpenSSH版本过低: {version}"

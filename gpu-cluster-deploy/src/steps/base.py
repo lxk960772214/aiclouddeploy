@@ -91,6 +91,24 @@ class BaseStep(ABC):
         self._status = StepStatus.PENDING
         self._retry_count = 0
 
+    # SSHManager 在命令因建连失败而根本没有执行时给的 stderr 前缀
+    _NOT_CONNECTED_PREFIXES = ("无法建立SSH连接", "SSH连接未建立")
+
+    @classmethod
+    def _is_not_connected(cls, result) -> bool:
+        """命令是否因为 SSH 没连上而根本没有执行（区别于"执行了但失败 / 输出为空"）"""
+        stderr = str(result.get("stderr") or "")
+        return result.get("exit_code") == -1 and stderr.startswith(cls._NOT_CONNECTED_PREFIXES)
+
+    def _assert_connected(self, host: str, result) -> None:
+        """SSH 没连上就抛异常；探测类代码拿到返回值后必须先调它
+
+        建连失败的返回值和"命令执行了但输出为空"在调用方看来一模一样，
+        不拦的话会被误报成"没有 GPU"、"工具不存在"之类（2026-12-11）。
+        """
+        if self._is_not_connected(result):
+            raise RuntimeError(f"[{host}] {result.get('stderr')}")
+
     @property
     def status(self) -> StepStatus:
         return self._status
@@ -167,6 +185,30 @@ class BaseStep(ABC):
                 )
                 results[host] = (False, f"检查异常: {str(e)}")
         return results
+
+    def waiting_for_reboot(self, host: str) -> bool:
+        """配置都已落盘、只差一次重启才生效时返回 True
+
+        这时 is_configured() 仍返回 False（目标还没有达成），但本步骤已没有可做的动作——
+        工具不重启节点。step 99 据此把这种节点记成"等待重启生效"的告警，而不是"未配置"的失败。
+        """
+        return False
+
+    @staticmethod
+    def removed_packages(plan_output: str) -> List[str]:
+        """从 apt-get -s 的模拟结果里找出安装方案中要卸载的软件包，没有则返回空列表
+
+        apt-get -s 每个要卸的包打印一行 "Remv <包名> ..."；
+        apt 的输出是 "The following packages will be REMOVED:" 加一段缩进的包名。
+        自动安装软件包的步骤都应先模拟（见 ARCHITECTURE.md"性能测试步骤"常见坑 3）。
+        """
+        removed = [line.split()[1] for line in plan_output.splitlines() if line.startswith("Remv ")]
+        listed = False
+        for line in plan_output.splitlines():
+            listed = listed or "will be REMOVED" in line
+            if listed and line.startswith((" ", "\t")) and line.strip():
+                removed.extend(line.split())
+        return sorted(set(removed))
 
     def rollback(self, hosts: List[str]) -> bool:
         """
@@ -374,6 +416,9 @@ class BaseStep(ABC):
         self.logger.info(f"[{self.step_id}] 批量执行: pdsh -w {hosts_str} \"{full_command}\"")
 
         if self.batch_executor:
+            # 批量执行统计按当前步骤归属（运行结束时的汇总展示用）
+            if hasattr(self.batch_executor, 'record_step_context'):
+                self.batch_executor.record_step_context(self.step_id)
             return self.batch_executor.execute(hosts, command, sudo=sudo)
         else:
             # 逐个执行
@@ -401,7 +446,8 @@ class BaseStep(ABC):
     def execute_on_host(self, host: str, command: str,
                         sudo: bool = False, username: str = None,
                         password: str = None, timeout: int = None,
-                        use_login_user: bool = False) -> Dict[str, Any]:
+                        use_login_user: bool = False,
+                        log_output: bool = True) -> Dict[str, Any]:
         """
         在单个主机上执行命令
 
@@ -414,6 +460,7 @@ class BaseStep(ABC):
             timeout: 超时时间（秒），默认使用 self.timeout
             use_login_user: True = 使用登录用户（step 0-11 用）
                            False = 使用部署用户（后续步骤用，默认）
+            log_output: False = 不把命令输出写进日志（读取大段文本自己解析时用）
 
         Returns:
             执行结果字典
@@ -463,6 +510,12 @@ class BaseStep(ABC):
             timeout=timeout
         )
 
+        # 建连失败：命令根本没执行。带上"用的哪个用户、哪把钥匙"和原因落日志，
+        # 否则部署日志里只剩一句"无法建立SSH连接"，看不出是认证问题还是网络问题
+        if self._is_not_connected(result):
+            for line in self._describe_connect_failure(host, username, private_key, str(result.stderr)):
+                self.logger.error(line)
+
         # 打印执行结果
         result_dict = {
             "success": result.success,
@@ -473,7 +526,7 @@ class BaseStep(ABC):
         }
 
         # 打印输出
-        if result.stdout and result.stdout.strip():
+        if log_output and result.stdout and result.stdout.strip():
             # 如果输出超过20行，只打印前20行和总行数
             stdout_lines = result.stdout.strip().split('\n')
             if len(stdout_lines) > 20:
@@ -486,7 +539,7 @@ class BaseStep(ABC):
                 for line in stdout_lines:
                     self.logger.info(f"  {line}")
 
-        if result.stderr and result.stderr.strip():
+        if log_output and result.stderr and result.stderr.strip():
             stderr_lines = result.stderr.strip().split('\n')
             if len(stderr_lines) > 10:
                 self.logger.warning(f"[{self.step_id}] [{host}] stderr (前10行/共{len(stderr_lines)}行):")
@@ -501,6 +554,28 @@ class BaseStep(ABC):
         self.logger.info(f"[{self.step_id}] [{host}] {status} exit_code={result.exit_code}, 耗时={result.duration:.2f}s")
 
         return result_dict
+
+    def _ensure_remote_dirs(self, host: str, *dirs: str) -> None:
+        """在节点上建目录；建不出来直接让步骤失败并说明原因
+
+        测试步骤都以当前部署用户的身份在这些目录里放源码、编译、写结果，
+        目录建不出来后面每一步都会失败，不如在这里报清是哪个目录、为什么。
+        """
+        result = self.execute_on_host(host, "mkdir -p " + " ".join(dirs))
+        self._assert_connected(host, result)
+        if not result.get("success"):
+            user = self._get_deploy_user(host) or self._get_login_user(host) or "未知用户"
+            reason = (result.get("stderr") or "").strip().splitlines()[:2]
+            raise RuntimeError(
+                f"[{host}] 无法创建目录 {' '.join(dirs)}（以用户 {user} 身份执行）: "
+                f"{' '.join(reason) or '未知原因'}。"
+                f"请确认测试目录（versions.yaml 的 test_packages.work_dir）存在、或当前用户有权创建")
+
+    def _read_remote_file(self, host: str, path: str) -> str:
+        """读取节点上一个文本文件的内容；读不到返回空串"""
+        result = self.execute_on_host(host, f"cat {path} 2>/dev/null", log_output=False)
+        self._assert_connected(host, result)
+        return result.get("stdout", "") if result.get("success") else ""
 
     def _get_node_config(self, host: str):
         """根据IP获取节点配置"""
@@ -567,10 +642,46 @@ class BaseStep(ABC):
             return node.password
         return None
 
+    def _describe_connect_failure(self, host: str, username: Optional[str],
+                                  private_key: Optional[str], stderr: str) -> List[str]:
+        """建连失败的日志内容：用的哪个用户、哪把钥匙、原因、下一步怎么办"""
+        reason = stderr
+        for prefix in self._NOT_CONNECTED_PREFIXES:
+            if reason.startswith(prefix):
+                reason = reason[len(prefix):].lstrip(": ").strip()
+                break
+        key_desc = f"配置的私钥 {private_key}" if private_key else "跳板机私钥"
+        lines = [f"[{self.step_id}] [{host}] SSH 未连上，命令没有执行（用户 {username}，{key_desc}）"]
+        if reason:
+            lines.append(f"  原因: {reason}")
+        hint = self._connect_failure_hint(host, username, private_key, stderr)
+        if hint:
+            lines.append(f"  处理: {hint}")
+        return lines
+
+    def _connect_failure_hint(self, host: str, username: Optional[str],
+                              private_key: Optional[str], stderr: str) -> str:
+        """按失败原因给出对应的处理办法，拿不准就不说"""
+        if "私钥文件不存在" in stderr:
+            return (f"private_key 指向的私钥文件不存在（当前: {private_key}）；"
+                    f"有跳板机时填跳板机上的路径，没有跳板机时填本机路径")
+        if "Authentication failed" not in stderr:
+            return ""
+        login_user = self._get_login_user(host)
+        deploy_user = self._get_deploy_user(host)
+        if username and username == deploy_user and deploy_user != login_user:
+            return (f"部署用户 {deploy_user} 是直接 SSH 登录的，它的免密由 --step 0d 配置；"
+                    f"只跑测试步骤的话，把 cluster.deploy_user 改成登录用户 {login_user} 即可")
+        return "检查节点的登录用户和密钥（node_batch.auth_template 或 nodes[] 的 username / private_key）"
+
     def _get_login_private_key(self, host: str) -> Optional[str]:
-        """获取登录用户的私钥路径"""
+        """获取登录用户的私钥路径
+
+        这里原样返回配置里的值，由 SSHManager 决定怎么用：PROXY 模式下它是跳板机上的
+        路径（连接前取回本地副本），DIRECT 模式下是本机路径。
+        """
         node = self._get_node_config(host)
-        if node and hasattr(node, 'private_key') and node.private_key:
+        if node and getattr(node, "private_key", None):
             return node.private_key
         return None
 
@@ -597,8 +708,10 @@ class BaseStep(ABC):
             result = self.ssh_manager.execute_on_host(
                 host, gpu_count_cmd,
                 username=self._get_login_user(host),
+                private_key=self._get_login_private_key(host),
                 timeout=10
             )
+            self._assert_connected(host, result)
             stdout = result.stdout.strip() if result.stdout else ""
             if stdout and stdout.isdigit() and int(stdout) > 0:
                 gpu_hosts.append(host)
@@ -682,6 +795,7 @@ class BaseStep(ABC):
                     host=host,
                     username=username,
                     password=self._get_login_password(host),
+                    private_key=self._get_login_private_key(host),
                     timeout=None  # 传输不设超时，让传输自然完成
                 )
                 results[host] = success
@@ -714,9 +828,23 @@ class BaseStep(ABC):
         """
         # 创建监控脚本
         # 注意：使用普通字符串拼接而非 f-string，避免 shell 变量 ${VAR} 被 Python 解释
+        # 节点联网代理（cluster.yaml 的 node_proxy.address）：
+        # wget/curl 都认 http_proxy/https_proxy/no_proxy 环境变量，在脚本内 export 即可
+        proxy_env = ""
+        if self.config and hasattr(self.config, 'node_proxy'):
+            proxy = getattr(self.config, 'node_proxy', None)
+            if proxy and getattr(proxy, 'enabled', False):
+                proxy_env = (
+                    'export http_proxy="' + proxy.address + '"\n'
+                    'export https_proxy="' + proxy.address + '"\n'
+                    'export no_proxy="' + proxy.no_proxy + '"\n'
+                    'export HTTP_PROXY="$http_proxy" HTTPS_PROXY="$https_proxy" NO_PROXY="$no_proxy"\n'
+                )
+
         monitor_script = '''
 set -e
 
+''' + proxy_env + '''
 DEST_FILE="''' + dest + '''"
 URL="''' + url + '''"
 STALL_TIMEOUT=''' + str(stall_timeout) + '''

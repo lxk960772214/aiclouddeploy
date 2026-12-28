@@ -85,8 +85,9 @@ class SSHKeySetup(BaseStep):
         login_user = self._get_login_user(host)
         ssh_dir = self._get_ssh_dir(username)
 
-        # 检查私钥和 authorized_keys 是否存在
-        check_cmd = f"test -f {ssh_dir}/id_rsa && test -s {ssh_dir}/authorized_keys && echo 'supported' || echo 'not_supported'"
+        # 检查私钥（文件名跟随实际类型，不能只认 id_rsa）和 authorized_keys 是否存在
+        key_exists_test = " -o ".join(f"test -f {ssh_dir}/{n}" for n in self._expected_key_names())
+        check_cmd = f"{key_exists_test} && test -s {ssh_dir}/authorized_keys && echo 'supported' || echo 'not_supported'"
         result = self.execute_on_host(host, check_cmd, sudo=True, use_login_user=True)
 
         return "supported" in result.get("stdout", "")
@@ -130,8 +131,9 @@ class SSHKeySetup(BaseStep):
             if not result.get("success") or "not_configured" in result.get("stdout", ""):
                 return False, f"用户 {username}: authorized_keys文件不存在或为空"
 
-            # 2. 检查私钥是否存在
-            key_check_cmd = f"test -f {ssh_dir}/id_rsa && echo 'exists' || echo 'not_exists'"
+            # 2. 检查私钥是否存在（文件名跟随密钥类型，如 ed25519 → id_ed25519）
+            key_exists_test = " -o ".join(f"test -f {ssh_dir}/{n}" for n in self._expected_key_names())
+            key_check_cmd = f"{key_exists_test} && echo 'exists' || echo 'not_exists'"
             key_result = self.execute_on_host(host, key_check_cmd, sudo=True, use_login_user=True)
 
             if not key_result.get("success") or "not_exists" in key_result.get("stdout", ""):
@@ -221,15 +223,136 @@ class SSHKeySetup(BaseStep):
 
         return results
 
+    # 公钥类型前缀 → 节点上的密钥文件名
+    KEY_TYPE_NAMES = {
+        "ssh-ed25519": "id_ed25519",
+        "ssh-rsa": "id_rsa",
+        "ecdsa-sha2-nistp256": "id_ecdsa",
+        "ecdsa-sha2-nistp384": "id_ecdsa",
+        "ecdsa-sha2-nistp521": "id_ecdsa",
+    }
+
+    def _key_name_from_pubkey(self, pubkey: str) -> str:
+        """公钥类型 → 密钥文件名（节点上的 ~/.ssh/id_* 必须与密钥类型一致）"""
+        if not pubkey:
+            return "id_ed25519"
+        return self.KEY_TYPE_NAMES.get(pubkey.split()[0], "id_ed25519")
+
+    def _expected_key_names(self) -> List[str]:
+        """
+        is_configured 期望节点上存在的密钥文件名列表
+
+        配置显式指定了本机私钥 → 只认它对应的文件名（能发现密钥被换成别的类型）；
+        无法静态推断 → 检查常见名称（ed25519 优先），任一存在即算有私钥。
+        """
+        configured_pub, _ = self._get_configured_keypair()
+        if configured_pub:
+            return [self._key_name_from_pubkey(configured_pub)]
+        return ["id_ed25519", "id_rsa", "id_ecdsa"]
+
+    def _configured_private_key_candidates(self) -> List[str]:
+        """配置中显式指定的私钥候选（按优先级），去掉重复"""
+        candidates: List[str] = []
+
+        # 1. 跳板机认证私钥（jumphost.auth.private_key，ConfigLoader 平铺为 jumphost.private_key）
+        jh = getattr(self.config, "jumphost", None) if self.config else None
+        for key in (
+            getattr(jh, "private_key", None),
+            getattr(getattr(jh, "auth", None), "private_key", None),
+        ):
+            if key and key not in candidates:
+                candidates.append(key)
+
+        # 2. 节点/批量模板私钥（本机可读才有意义；节点侧路径如 /root/.ssh/id_ed25519
+        #    在控制机不可读时会被下面的 isfile 过滤，不影响 PROXY 模式）
+        if self.config and hasattr(self.config, "nodes"):
+            for node in (self.config.nodes or []):
+                key = getattr(node, "private_key", None)
+                if key and key not in candidates:
+                    candidates.append(key)
+
+        return candidates
+
+    def _read_local_pubkey(self, private_key_path: str) -> Optional[str]:
+        """读取本机密钥对的公钥：优先同名 .pub 文件，缺失时从私钥推导（只读，不落盘）"""
+        pub_path = private_key_path + ".pub"
+        if os.path.isfile(pub_path):
+            with open(pub_path, "r") as f:
+                for line in f:
+                    if line.startswith("ssh-"):
+                        return line.strip()
+        try:
+            import subprocess
+            result = subprocess.run(
+                ["ssh-keygen", "-y", "-f", private_key_path],
+                capture_output=True, text=True, timeout=10
+            )
+            derived = result.stdout.strip()
+            if result.returncode == 0 and derived.startswith("ssh-"):
+                return derived
+            self.logger.warning(f"[源密钥] 从私钥推导公钥失败: {result.stderr.strip()}")
+        except Exception as e:
+            self.logger.warning(f"[源密钥] 从私钥推导公钥异常: {e}")
+        return None
+
+    def _get_configured_keypair(self) -> tuple:
+        """
+        沿用配置显式指定的私钥（PROXY/DIRECT 通用，最高优先级）
+
+        配置写了 private_key（如 ed25519）时，全集群复用该密钥对：
+        公钥进 authorized_keys、私钥下发到节点、后续连接默认用它，
+        不在跳板机/节点上生成新密钥。
+
+        Returns:
+            (pubkey, private_key_path)，无可用候选则 (None, None)
+        """
+        if getattr(self, "_configured_keypair_cache", None):
+            return self._configured_keypair_cache
+
+        result = (None, None)
+        for cand in self._configured_private_key_candidates():
+            path = os.path.expanduser(str(cand))
+            if not os.path.isfile(path):
+                self.logger.debug(f"[源密钥] 配置的私钥控制机不可读，跳过: {cand}")
+                continue
+            pubkey = self._read_local_pubkey(path)
+            if pubkey:
+                self.logger.info(f"[源密钥] 沿用配置指定的私钥: {path} (类型 {pubkey.split()[0]})")
+                result = (pubkey, path)
+                break
+
+        self._configured_keypair_cache = result
+        return result
+
+    def _download_jumphost_key(self, key_name: str, remote_ssh_dir: str) -> Optional[str]:
+        """下载跳板机的同名私钥到本地临时目录，并更新 ssh_manager 默认密钥"""
+        if not self.ssh_manager or not getattr(self.ssh_manager, 'jump_client', None):
+            return None
+        try:
+            import tempfile
+            sftp = self.ssh_manager.jump_client.open_sftp()
+            temp_dir = (getattr(self.ssh_manager, '_jumphost_key_temp_dir', None)
+                        or tempfile.mkdtemp(prefix="gpu_deploy_jumphost_key_"))
+            local_key_path = os.path.join(temp_dir, key_name)
+            sftp.get(f"{remote_ssh_dir}/{key_name}", local_key_path)
+            sftp.close()
+            os.chmod(local_key_path, 0o600)
+
+            # 后续连接节点时使用与公钥同名配对的这把私钥
+            self.ssh_manager._default_private_key = local_key_path
+            self.ssh_manager._jumphost_key_temp_dir = temp_dir
+            self.logger.info(f"[跳板机] 私钥 {key_name} 已下载到本地: {local_key_path}")
+            return local_key_path
+        except Exception as e:
+            self.logger.warning(f"[跳板机] 下载私钥 {key_name} 失败: {e}")
+            return None
+
     def _get_jumphost_keypair(self) -> tuple:
         """
-        获取跳板机的密钥对 (PROXY 模式)
+        获取跳板机的密钥对 (PROXY 模式；配置未指定本机私钥时的回退路径)
 
-        核心逻辑：
-        1. 从跳板机获取/生成密钥对
-        2. 确保私钥下载到本地（如果 ssh_manager 还没下载，则手动下载）
-        3. 在跳板机上也将公钥添加到自己的 authorized_keys
-        4. 返回 (pubkey, private_key_path) 供后续分发到所有节点
+        公钥与私钥必须同名配对：跳板机上读取/生成哪个名字的公钥，
+        本地就配对同名私钥，避免"公钥来自 A 密钥、私钥来自 B 密钥"的错配。
 
         Returns:
             (pubkey, private_key_path) 元组，无跳板机则返回 (None, None)
@@ -255,79 +378,71 @@ class SSHKeySetup(BaseStep):
             jh_password = getattr(jumphost, 'password', None)
             jh_port = getattr(jumphost, 'port', 22) or 22
 
-        # 获取/生成公钥
+        jh_ssh_dir = "/root/.ssh" if jh_user == "root" else f"/home/{jh_user}/.ssh"
+
+        # 探测顺序：① ssh_manager 初始化时已下载的密钥（名字保持一致，pub/priv 才能
+        #           配对）② id_ed25519（现代默认）③ id_rsa（存量跳板机）
+        downloaded_key = getattr(self.ssh_manager, '_default_private_key', None)
+        downloaded_dir = getattr(self.ssh_manager, '_jumphost_key_temp_dir', None)
+        downloaded_name = None
+        if (downloaded_key and downloaded_dir and os.path.isfile(downloaded_key)
+                and os.path.dirname(downloaded_key) == downloaded_dir):
+            downloaded_name = os.path.basename(downloaded_key)
+
+        probe_names = []
+        for name in (downloaded_name, "id_ed25519", "id_rsa"):
+            if name and name not in probe_names:
+                probe_names.append(name)
+
         pubkey = None
-        key_generated = False
+        private_key_path = None
         try:
-            # 先尝试读取已有公钥
-            result = self.ssh_manager.execute_on_jumphost(
-                jumphost.host, jh_port, jh_user, jh_password,
-                "cat ~/.ssh/id_rsa.pub 2>/dev/null"
-            )
-            if result.success and result.stdout.strip():
-                pubkey = result.stdout.strip()
-                self.logger.info("[跳板机] 获取已有公钥成功")
-            else:
-                # 没有密钥，在跳板机上生成
-                self.logger.info("[跳板机] 未找到密钥，生成新密钥对...")
+            for key_name in probe_names:
+                result = self.ssh_manager.execute_on_jumphost(
+                    jumphost.host, jh_port, jh_user, jh_password,
+                    f"cat {jh_ssh_dir}/{key_name}.pub 2>/dev/null"
+                )
+                if not (result.success and result.stdout.strip().startswith("ssh-")):
+                    continue
+
+                pubkey = result.stdout.strip().splitlines()[0].strip()
+                if downloaded_name == key_name:
+                    # 初始化时下载过的同名私钥，pub/priv 天然配对
+                    private_key_path = downloaded_key
+                    self.logger.info(f"[跳板机] 沿用已下载的同名私钥: {downloaded_key}")
+                else:
+                    private_key_path = self._download_jumphost_key(key_name, jh_ssh_dir)
+                break
+
+            if not pubkey:
+                # 跳板机上没有任何可用密钥 → 生成新的 ed25519 密钥对
+                self.logger.info("[跳板机] 未找到可用密钥，生成新密钥对 (ed25519)...")
                 gen_result = self.ssh_manager.execute_on_jumphost(
                     jumphost.host, jh_port, jh_user, jh_password,
-                    "ssh-keygen -q -t rsa -N '' -f ~/.ssh/id_rsa && cat ~/.ssh/id_rsa.pub"
+                    f"mkdir -p {jh_ssh_dir} && "
+                    f"ssh-keygen -q -t ed25519 -N '' -f {jh_ssh_dir}/id_ed25519 && "
+                    f"cat {jh_ssh_dir}/id_ed25519.pub"
                 )
-                if gen_result.success and gen_result.stdout.strip():
-                    pubkey = gen_result.stdout.strip()
-                    key_generated = True
-                    self.logger.info("[跳板机] 密钥对生成成功")
-                else:
-                    self.logger.warning(f"[跳板机] 生成密钥失败: {gen_result.stderr if gen_result else 'unknown'}")
+                if not (gen_result.success and gen_result.stdout.strip().startswith("ssh-")):
+                    self.logger.warning(
+                        f"[跳板机] 生成密钥失败: {gen_result.stderr if gen_result else 'unknown'}")
                     return None, None
+                pubkey = gen_result.stdout.strip().splitlines()[0].strip()
+                self.logger.info("[跳板机] 密钥对生成成功")
+
+                # 公钥加入跳板机自身 authorized_keys（幂等追加，不覆盖已有内容）
+                self.ssh_manager.execute_on_jumphost(
+                    jumphost.host, jh_port, jh_user, jh_password,
+                    f"mkdir -p {jh_ssh_dir} && "
+                    f"grep -qF '{pubkey}' {jh_ssh_dir}/authorized_keys 2>/dev/null || "
+                    f"echo '{pubkey}' >> {jh_ssh_dir}/authorized_keys && "
+                    f"chmod 600 {jh_ssh_dir}/authorized_keys"
+                )
+
+                private_key_path = self._download_jumphost_key("id_ed25519", jh_ssh_dir)
         except Exception as e:
-            self.logger.warning(f"[跳板机] 获取/生成公钥失败: {e}")
+            self.logger.warning(f"[跳板机] 获取/生成密钥对失败: {e}")
             return None, None
-
-        if not pubkey:
-            return None, None
-
-        # 在跳板机上确保公钥添加到自己的 authorized_keys
-        try:
-            self.ssh_manager.execute_on_jumphost(
-                jumphost.host, jh_port, jh_user, jh_password,
-                "mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
-                "grep -qF '" + pubkey + "' ~/.ssh/authorized_keys 2>/dev/null || "
-                "echo '" + pubkey + "' >> ~/.ssh/authorized_keys && "
-                "chmod 600 ~/.ssh/authorized_keys"
-            )
-            self.logger.info("[跳板机] 公钥已添加到 authorized_keys")
-        except Exception as e:
-            self.logger.warning(f"[跳板机] 添加公钥到 authorized_keys 失败: {e}")
-
-        # 获取私钥本地路径
-        # 如果 ssh_manager 已经下载了私钥（_detect_jumphost_key_for_nodes），直接使用
-        # 否则需要手动下载
-        private_key_path = getattr(self.ssh_manager, '_default_private_key', None)
-        temp_dir_exists = getattr(self.ssh_manager, '_jumphost_key_temp_dir', None) is not None
-
-        if private_key_path and os.path.isfile(private_key_path):
-            self.logger.info(f"[跳板机] 使用已下载的私钥: {private_key_path}")
-        elif self.ssh_manager and hasattr(self.ssh_manager, 'jump_client') and self.ssh_manager.jump_client:
-            # 手动下载跳板机私钥到本地
-            try:
-                import tempfile
-                sftp = self.ssh_manager.jump_client.open_sftp()
-                temp_dir = tempfile.mkdtemp(prefix="gpu_deploy_jumphost_key_")
-                local_key_path = os.path.join(temp_dir, "id_rsa")
-                sftp.get(f"/root/.ssh/id_rsa" if jh_user == "root" else f"/home/{jh_user}/.ssh/id_rsa", local_key_path)
-                sftp.close()
-                os.chmod(local_key_path, 0o600)
-
-                # 更新 ssh_manager 的默认私钥路径
-                self.ssh_manager._default_private_key = local_key_path
-                self.ssh_manager._jumphost_key_temp_dir = temp_dir
-                private_key_path = local_key_path
-                self.logger.info(f"[跳板机] 手动下载私钥到本地: {local_key_path}")
-            except Exception as e:
-                self.logger.warning(f"[跳板机] 下载私钥失败: {e}")
-                private_key_path = None
 
         return pubkey, private_key_path
 
@@ -335,40 +450,25 @@ class SSHKeySetup(BaseStep):
         """
         获取本机密钥对 (DIRECT 模式)
         无跳板机时，本机约等于跳板机，用本机密钥分发到所有节点。
+        配置里显式写的 private_key 已由 _get_configured_keypair 提前处理。
 
         Returns:
             (pubkey, private_key_path) 元组，无可用密钥则返回 (None, None)
         """
         key_dir = os.path.expanduser("~/.ssh")
-        key_filenames = ["id_rsa", "id_ed25519", "id_ecdsa"]
-
-        private_key_path = None
-        for key_name in key_filenames:
+        # ed25519 优先：有现代密钥就沿用，避免默认挑选/生成 id_rsa
+        for key_name in ["id_ed25519", "id_rsa", "id_ecdsa"]:
             key_path = os.path.join(key_dir, key_name)
-            if os.path.isfile(key_path):
-                private_key_path = key_path
-                break
+            if not os.path.isfile(key_path):
+                continue
+            pubkey = self._read_local_pubkey(key_path)
+            if pubkey:
+                self.logger.info(f"[本机] 获取密钥对成功: {key_path}")
+                return pubkey, key_path
+            self.logger.warning(f"[本机] 私钥存在但读取公钥失败: {key_path}")
 
-        if not private_key_path:
-            self.logger.warning("[本机] 未找到可用私钥 (~/.ssh/id_rsa 等)")
-            return None, None
-
-        # 读取公钥
-        pub_key_path = private_key_path + ".pub"
-        pubkey = None
-        if os.path.isfile(pub_key_path):
-            with open(pub_key_path, 'r') as f:
-                for line in f:
-                    if line.startswith('ssh-'):
-                        pubkey = line.strip()
-                        break
-
-        if not pubkey:
-            self.logger.warning(f"[本机] 公钥文件无效或不存在: {pub_key_path}")
-            return None, None
-
-        self.logger.info(f"[本机] 获取密钥对成功: {private_key_path}")
-        return pubkey, private_key_path
+        self.logger.warning("[本机] 未找到可用私钥 (~/.ssh/id_ed25519 等)")
+        return None, None
 
     def execute(self, hosts: List[str]) -> StepResult:
         """执行SSH免密配置"""
@@ -415,14 +515,26 @@ class SSHKeySetup(BaseStep):
         all_pubkeys_by_user: Dict[str, List[str]] = {user: [] for user in users}
 
         # 2.5 获取源密钥对
-        # PROXY 模式 → 跳板机密钥；DIRECT 模式 → 本机密钥
+        # 优先级: ① 配置显式指定的 private_key（控制机可读）→ 全集群沿用，不生成新密钥对
+        #        ② PROXY → 跳板机现有密钥对（同名配对读取/下载/生成）；DIRECT → 本机 ~/.ssh
+        #        ③ 都没有 → 每个节点自行生成
         # 源密钥会分发到所有节点，使所有节点共享同一份密钥对实现免密互访
         is_proxy_mode = self.ssh_manager and getattr(self.ssh_manager, 'is_proxy_mode', False)
 
-        if is_proxy_mode:
-            source_pubkey, source_private_key_path = self._get_jumphost_keypair()
-        else:
-            source_pubkey, source_private_key_path = self._get_local_keypair()
+        source_pubkey, source_private_key_path = self._get_configured_keypair()
+        configured_used = bool(source_pubkey)
+
+        if not source_pubkey:
+            if is_proxy_mode:
+                source_pubkey, source_private_key_path = self._get_jumphost_keypair()
+            else:
+                source_pubkey, source_private_key_path = self._get_local_keypair()
+        elif self.ssh_manager is not None:
+            # 0d 之后连接/上传默认改用源密钥，与 authorized_keys 里分发的公钥配对
+            self.ssh_manager._default_private_key = source_private_key_path
+
+        # 源密钥在节点上的文件名跟随密钥类型（ed25519 → id_ed25519），不得硬编码 id_rsa
+        source_key_name = self._key_name_from_pubkey(source_pubkey) if source_pubkey else "id_ed25519"
 
         use_source_key = (
             source_private_key_path
@@ -438,7 +550,10 @@ class SSHKeySetup(BaseStep):
         # 3. 在所有节点为所有用户配置SSH密钥
         if use_source_key:
             # 有源密钥 → 直接复用源密钥对，不在工作节点重新生成
-            source_name = "跳板机" if is_proxy_mode else "本机"
+            if configured_used:
+                source_name = "配置指定"
+            else:
+                source_name = "跳板机" if is_proxy_mode else "本机"
             self.logger.info(f"使用{source_name}密钥，直接配置到所有节点（不重新生成密钥）...")
 
             # 读取源私钥内容
@@ -464,16 +579,16 @@ class SSHKeySetup(BaseStep):
                     mkdir_cmd = f'mkdir -p {ssh_dir} && chown {username}:{username} {ssh_dir} && chmod 700 {ssh_dir}'
                     self.execute_on_host(host, mkdir_cmd, sudo=True, use_login_user=True)
 
-                    # 写入私钥（使用base64避免shell转义问题）
-                    write_key_cmd = f"echo '{private_key_b64}' | base64 -d > {ssh_dir}/id_rsa"
+                    # 写入私钥（使用base64避免shell转义问题；文件名跟随密钥类型，如 id_ed25519）
+                    write_key_cmd = f"echo '{private_key_b64}' | base64 -d > {ssh_dir}/{source_key_name}"
                     self.execute_on_host(host, write_key_cmd, sudo=True, use_login_user=True)
 
                     # 写入公钥
-                    write_pubkey_cmd = f'printf "%s\\n" "{source_pubkey}" > {ssh_dir}/id_rsa.pub'
+                    write_pubkey_cmd = f'printf "%s\\n" "{source_pubkey}" > {ssh_dir}/{source_key_name}.pub'
                     self.execute_on_host(host, write_pubkey_cmd, sudo=True, use_login_user=True)
 
                     # 设置权限
-                    chmod_cmd = f'chown -R {username}:{username} {ssh_dir} && chmod 700 {ssh_dir} && chmod 600 {ssh_dir}/id_rsa && chmod 644 {ssh_dir}/id_rsa.pub'
+                    chmod_cmd = f'chown -R {username}:{username} {ssh_dir} && chmod 700 {ssh_dir} && chmod 600 {ssh_dir}/{source_key_name} && chmod 644 {ssh_dir}/{source_key_name}.pub'
                     self.execute_on_host(host, chmod_cmd, sudo=True, use_login_user=True)
 
         else:
@@ -491,24 +606,29 @@ class SSHKeySetup(BaseStep):
                         self.logger.warning(f"[{host}] 用户 {username} 不存在，跳过")
                         continue
 
-                    # 检查并生成密钥
-                    check_cmd = f'test -f {ssh_dir}/id_rsa && echo exists || echo not_exists'
-                    result = self.execute_on_host(host, check_cmd, sudo=True, use_login_user=True)
+                    # 查找节点上已有的密钥（任意类型），有就复用，不另生成
+                    find_key_cmd = (
+                        f"for k in id_ed25519 id_rsa id_ecdsa; do "
+                        f"test -f {ssh_dir}/$k && echo $k && break; done"
+                    )
+                    result = self.execute_on_host(host, find_key_cmd, sudo=True, use_login_user=True)
+                    node_key_name = result.get('stdout', '').strip()
 
-                    if 'not_exists' in result.get('stdout', ''):
+                    if not node_key_name:
                         # 确保.ssh目录存在
                         mkdir_cmd = f'mkdir -p {ssh_dir} && chown {username}:{username} {ssh_dir}'
                         self.execute_on_host(host, mkdir_cmd, sudo=True, use_login_user=True)
                         # 使用 -q 静默模式生成密钥，避免输出 fingerprint 和 randomart
-                        gen_cmd = f'su - {username} -c "ssh-keygen -q -t rsa -N \'\' -f {ssh_dir}/id_rsa"'
+                        gen_cmd = f'su - {username} -c "ssh-keygen -q -t ed25519 -N \'\' -f {ssh_dir}/id_ed25519"'
                         self.execute_on_host(host, gen_cmd, sudo=True, use_login_user=True)
+                        node_key_name = 'id_ed25519'
 
                     # 确保公钥存在（从私钥提取），静默模式避免输出额外信息
-                    ensure_pubkey_cmd = f'test -f {ssh_dir}/id_rsa.pub || (ssh-keygen -y -f {ssh_dir}/id_rsa 2>/dev/null > {ssh_dir}/id_rsa.pub)'
+                    ensure_pubkey_cmd = f'test -f {ssh_dir}/{node_key_name}.pub || (ssh-keygen -y -f {ssh_dir}/{node_key_name} 2>/dev/null > {ssh_dir}/{node_key_name}.pub)'
                     self.execute_on_host(host, ensure_pubkey_cmd, sudo=True, use_login_user=True)
 
                     # 设置权限
-                    chmod_cmd = f'chown -R {username}:{username} {ssh_dir} && chmod 700 {ssh_dir} && chmod 600 {ssh_dir}/id_rsa'
+                    chmod_cmd = f'chown -R {username}:{username} {ssh_dir} && chmod 700 {ssh_dir} && chmod 600 {ssh_dir}/{node_key_name}'
                     self.execute_on_host(host, chmod_cmd, sudo=True, use_login_user=True)
 
         # 4. 收集所有节点所有用户的公钥
@@ -521,8 +641,18 @@ class SSHKeySetup(BaseStep):
                 for username in users:
                     ssh_dir = self._get_ssh_dir(username)
 
+                    # 找到该节点实际使用的密钥名（与生成阶段一致，不硬编码 id_rsa）
+                    find_key_cmd = (
+                        f"for k in id_ed25519 id_rsa id_ecdsa; do "
+                        f"test -f {ssh_dir}/$k && echo $k && break; done"
+                    )
+                    find_result = self.execute_on_host(host, find_key_cmd, sudo=True, use_login_user=True)
+                    node_key_name = find_result.get('stdout', '').strip()
+                    if not node_key_name:
+                        continue
+
                     # 只获取以ssh-开头的有效公钥行，过滤掉ssh-keygen的输出
-                    get_pubkey_cmd = f"grep '^ssh-' {ssh_dir}/id_rsa.pub 2>/dev/null | head -1"
+                    get_pubkey_cmd = f"grep '^ssh-' {ssh_dir}/{node_key_name}.pub 2>/dev/null | head -1"
                     result = self.execute_on_host(host, get_pubkey_cmd, sudo=True, use_login_user=True)
                     if result["success"] and result["stdout"].strip():
                         pubkey = result["stdout"].strip()
@@ -549,11 +679,15 @@ class SSHKeySetup(BaseStep):
                 self.execute_on_host(host, mkdir_cmd, sudo=True, use_login_user=True)
 
                 # 使用临时文件写入，避免重复追加问题
-                # 1. 先创建临时文件
+                # 1. 先创建临时文件，并保留 authorized_keys 已有条目（防覆盖：
+                #    节点上可能已有交付密钥/工具连接依赖的其他信任条目，清空会导致
+                #    下次部署连接不上节点）
                 temp_auth_keys = f"{ssh_dir}/authorized_keys.tmp"
                 self.execute_on_host(host, f'rm -f {temp_auth_keys}', sudo=True, use_login_user=True)
+                keep_cmd = f"grep '^ssh-' {ssh_dir}/authorized_keys 2>/dev/null >> {temp_auth_keys} || true"
+                self.execute_on_host(host, keep_cmd, sudo=True, use_login_user=True)
 
-                # 2. 写入所有公钥到临时文件（只写入有效的ssh-开头的公钥）
+                # 2. 写入所有待分发公钥到临时文件（只写入有效的ssh-开头的公钥）
                 for pubkey in all_pubkeys_by_user[username]:
                     # 验证公钥格式后再写入
                     if pubkey.startswith('ssh-'):

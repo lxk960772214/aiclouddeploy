@@ -8,10 +8,27 @@
 - 批量并行执行
 """
 
+import re
 from typing import List, Optional, Tuple, Dict
 from src.steps.base import BaseStep, StepResult, StepStatus
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
+
+
+_VERSION_COMPONENTS = re.compile(r"\d+")
+
+
+def toolkit_version(version: Optional[str]) -> Optional[str]:
+    """取 CUDA Toolkit 版本的"主版本.次版本"："13.0.0"、"13.0" → "13.0"
+
+    CUDA Toolkit 以主版本.次版本区分（13.0 / 12.8 / 13.1），第三段是修补版本号
+    （13.0.0 和 13.0.1 是同一个 13.0），安装目录也只到次版本（/usr/local/cuda-13.0）。
+    只写了主版本的按 .0 处理；一个数字都没有返回 None。
+    """
+    parts = _VERSION_COMPONENTS.findall(version or "")
+    if not parts:
+        return None
+    return parts[0] + "." + (parts[1] if len(parts) > 1 else "0")
 
 
 class CUDAToolkit(BaseStep):
@@ -62,16 +79,11 @@ class CUDAToolkit(BaseStep):
             # 检查版本是否匹配配置的目标版本
             target_version = getattr(cuda_config, 'version', None) if cuda_config else None
             if target_version:
-                # 精确匹配版本号
-                if version == target_version or target_version in version:
-                    return True, f"CUDA已安装: {version}（匹配目标版本）"
-                # 检查主版本是否匹配
-                target_major = target_version.split('.')[0]
-                current_major = version.split('.')[0] if version else ""
-                if target_major == current_major:
-                    return True, f"CUDA已安装: {version}（主版本匹配）"
-                else:
-                    return False, f"CUDA版本不匹配: 当前={version}, 目标={target_version}"
+                # 只比较主版本.次版本：目标 13.0.0、已装 13.0 或 13.0.1 都算匹配；13.1 不匹配
+                if toolkit_version(version) == toolkit_version(target_version):
+                    return True, f"CUDA已安装: {version}（匹配目标版本 {target_version}）"
+                return False, (f"CUDA版本不匹配: 当前={version}, 目标={target_version}"
+                               f"（按主版本.次版本比较：{toolkit_version(version)} 对 {toolkit_version(target_version)}）")
 
             return True, f"CUDA已安装: {version}"
 
@@ -229,9 +241,8 @@ echo "UNINSTALL_DONE"
             if not install_result.get("success"):
                 return host, {"success": False, "error": f"CUDA安装失败: {install_result.get('stderr', '未知错误')[:500]}"}
 
-            # 创建符号链接
-            version_parts = target_version.split('.')
-            cuda_path = f"/usr/local/cuda-{version_parts[0]}.{version_parts[1]}"
+            # 创建符号链接（安装目录只到次版本，如 /usr/local/cuda-13.0）
+            cuda_path = f"/usr/local/cuda-{toolkit_version(target_version) or target_version}"
             symlink_cmd = f"ln -sf {cuda_path} /usr/local/cuda"
             self.execute_on_host(host, symlink_cmd, sudo=True, timeout=30)
 
@@ -242,13 +253,16 @@ grep -q 'export LD_LIBRARY_PATH=/usr/local/cuda/lib64' /etc/profile || echo "exp
 '''
             self.execute_on_host(host, env_cmd, sudo=True, timeout=30)
 
-            # 验证安装
-            verify_result = self.execute_on_host(host, "/usr/local/cuda/bin/nvcc -V", timeout=60)
-            if verify_result.get("success") and version_parts[0] in verify_result.get("stdout", ""):
-                self.logger.info(f"[{host}] CUDA安装成功，版本: {target_version}")
-                return host, {"success": True, "installed_version": target_version, **host_result}
-            else:
-                return host, {"success": False, "error": "CUDA版本验证失败", **host_result}
+            # 验证安装：必须读到目标的主版本.次版本，只在输出里看到主版本号不算
+            verify_result = self.execute_on_host(
+                host, "/usr/local/cuda/bin/nvcc -V 2>/dev/null | grep release | awk '{print $6}'", timeout=60)
+            installed = (verify_result.get("stdout", "") or "").strip().rstrip(",")
+            if installed and toolkit_version(installed) == toolkit_version(target_version):
+                self.logger.info(f"[{host}] CUDA安装成功，版本: {installed}")
+                return host, {"success": True, "installed_version": installed, **host_result}
+            return host, {"success": False,
+                          "error": f"CUDA版本验证失败: 期望 {target_version}，nvcc 报告 {installed or '读不到版本'}",
+                          **host_result}
 
         # 并行安装
         with ThreadPoolExecutor(max_workers=5) as executor:
@@ -302,13 +316,12 @@ grep -q 'export LD_LIBRARY_PATH=/usr/local/cuda/lib64' /etc/profile || echo "exp
         hosts_to_uninstall = []
         hosts_to_install = []
 
-        target_major = target_version.split('.')[0]
+        target_release = toolkit_version(target_version)
         for host, (has_cuda, current_version) in cuda_status.items():
             if has_cuda and current_version:
-                current_major = current_version.split('.')[0] if current_version else ""
-
-                if current_major == target_major:
-                    self.logger.info(f"[{host}] CUDA主版本匹配，跳过安装: {current_version}")
+                # 只比较主版本.次版本：13.0 对 13.0.0 算匹配；13.1 对 13.0.0 不匹配，需要卸载重装
+                if toolkit_version(current_version) == target_release:
+                    self.logger.info(f"[{host}] CUDA版本匹配（{current_version}），跳过安装")
                     hosts_to_skip.append(host)
                     results[host] = {"success": True, "action": "skipped_version_match", "current_version": current_version}
                     continue

@@ -6,6 +6,7 @@ import os
 import time
 import socket
 import tempfile
+import threading
 import paramiko
 from typing import Dict, List, Optional, Tuple, Any
 from dataclasses import dataclass
@@ -36,6 +37,12 @@ def _load_private_key(key_path: str, password: Optional[str] = None) -> paramiko
     Raises:
         ValueError: 无法识别或加载密钥类型
     """
+    # 调用方一般已经 expanduser 过，这里再兜一次，保证报错里是展开后的路径。
+    # 文件不存在要单独报：否则会一路试到最后的"不支持的密钥类型"，把人引到错误的方向
+    key_path = os.path.expanduser(key_path)
+    if not os.path.exists(key_path):
+        raise ValueError(f"私钥文件不存在: {key_path}")
+
     # 按常见优先级依次尝试不同密钥类型
     # 注意：paramiko 3.x 移除了 DSSKey，需要动态检测
     key_classes = [
@@ -118,6 +125,7 @@ class SSHConnection:
         self.client: Optional[paramiko.SSHClient] = None
         self._connected = False
         self._is_root: Optional[bool] = None  # 缓存 root 用户状态
+        self.last_error: Optional[str] = None  # 最近一次 connect() 失败的原因
 
     def connect(self, timeout: int = 30) -> bool:
         """建立SSH连接"""
@@ -217,6 +225,7 @@ class SSHConnection:
 
         except Exception as e:
             logger.error(f"SSH连接失败: {self.username}@{self.host} - {e}")
+            self.last_error = str(e)
             self._connected = False
             return False
 
@@ -261,6 +270,35 @@ class SSHConnection:
             self._is_root = False
             return False
 
+    @staticmethod
+    def _read_command_output(stdout, stderr) -> Tuple[str, str, int]:
+        """读完一条命令的 stdout / stderr，再取退出码
+
+        顺序不能反。先等退出码再读输出时，输出一旦超过 SSH 通道窗口（paramiko 默认 2 MB），
+        对端就被写满，发不出后面的数据，也不发退出码，两边互相等待
+        （2026-12-23：6.5 MB 的 gpu_burn 日志让步骤 44 卡死）。
+        stderr 放在另一个线程里同时读，否则 stderr 写满窗口时同样会卡住 stdout。
+        超时含义不变：等待期间超过通道超时时间没有任何数据，就抛 socket.timeout。
+        """
+        captured = {}
+
+        def read_stderr():
+            try:
+                captured["stderr"] = stderr.read()
+            except Exception as e:
+                captured["stderr_error"] = e
+
+        reader = threading.Thread(target=read_stderr, daemon=True)
+        reader.start()
+        stdout_bytes = stdout.read()
+        exit_code = stdout.channel.recv_exit_status()
+        reader.join()
+        if "stderr_error" in captured:
+            raise captured["stderr_error"]
+        return (stdout_bytes.decode('utf-8', errors='replace'),
+                captured.get("stderr", b"").decode('utf-8', errors='replace'),
+                exit_code)
+
     def execute(self, command: str, timeout: int = 300,
                 sudo: bool = False, sudo_password: Optional[str] = None) -> SSHResult:
         """执行命令"""
@@ -294,9 +332,7 @@ class SSHConnection:
 
             stdin, stdout, stderr = self.client.exec_command(command, timeout=timeout)
 
-            exit_code = stdout.channel.recv_exit_status()
-            stdout_str = stdout.read().decode('utf-8', errors='replace')
-            stderr_str = stderr.read().decode('utf-8', errors='replace')
+            stdout_str, stderr_str, exit_code = self._read_command_output(stdout, stderr)
 
             duration = time.time() - start_time
 
@@ -387,6 +423,11 @@ class SSHManager:
         self.jump_client: Optional[paramiko.SSHClient] = None
         self.connections: Dict[str, SSHConnection] = {}
         self._jump_connected = False
+        # 最近一次建连失败的原因。按线程隔离：批量执行时多个线程同时重连，互不覆盖
+        self._conn_error = threading.local()
+        # 跳转服务器上的私钥路径 → 已取回本地的副本；_jumphost_keys_lock 保护取回过程
+        self._jumphost_keys: Dict[str, str] = {}
+        self._jumphost_keys_lock = threading.Lock()
         # 运行模式：有跳转服务器配置即为 PROXY 模式（Mac/外部机器）
         self._runtime_mode = RuntimeMode.PROXY if jumphost_config else RuntimeMode.DIRECT
         # 保存默认认证信息（来自 jumphost 配置，用于连接内部节点）
@@ -528,7 +569,7 @@ class SSHManager:
 
             # 下载私钥到本地临时文件
             sftp = self.jump_client.open_sftp()
-            temp_dir = tempfile.mkdtemp(prefix="gpu_deploy_jumphost_key_")
+            temp_dir = self._key_temp_dir()
             local_key_path = os.path.join(temp_dir, os.path.basename(found_key_path))
 
             # 使用 sftp.get 下载，避免 bytes/str 编码问题
@@ -540,11 +581,82 @@ class SSHManager:
 
             # 更新默认密钥路径，后续连接内部节点时使用
             self._default_private_key = local_key_path
-            self._jumphost_key_temp_dir = temp_dir  # 保存临时目录以便清理
             logger.info(f"已下载跳转服务器私钥到本地: {local_key_path}（用于连接内部节点）")
+            # 节点配置里写的如果正是这个文件，直接复用这份副本，不必再取一次
+            self._jumphost_keys[found_key_path] = local_key_path
 
         except Exception as e:
             logger.debug(f"探测跳转服务器私钥失败（不影响跳转服务器本身连接）: {e}")
+
+    def _key_temp_dir(self) -> str:
+        """存放从跳转服务器取回的私钥副本的本地临时目录（整个运行期共用一个，断开时清理）"""
+        temp_dir = getattr(self, "_jumphost_key_temp_dir", None)
+        if not temp_dir or not os.path.isdir(temp_dir):
+            temp_dir = tempfile.mkdtemp(prefix="gpu_deploy_jumphost_key_")
+            self._jumphost_key_temp_dir = temp_dir
+        return temp_dir
+
+    def _jumphost_private_key(self, key_path: str) -> Optional[str]:
+        """取回跳转服务器上的私钥，返回本地副本的路径；取不到返回 None
+
+        PROXY 模式下连接节点的 SSH 是从控制机发起的（经跳转服务器隧道），
+        认证用的私钥必须在本机，所以节点配置的 private_key 要先经 SFTP 取回来。
+        `~` 按跳转服务器登录用户的家目录展开，不是控制机的。
+
+        取不到不能当成致命错误：存量配置里这个路径未必和跳转服务器上的文件对得上，
+        调用方会回退到自动探测到的跳转服务器私钥。
+        """
+        if not self.jump_client:
+            return None
+        remote_path = self._jumphost_path(key_path)
+        # 整个取回过程加锁：两个线程同时取同一个文件会写坏同一份本地副本
+        with self._jumphost_keys_lock:
+            if remote_path in self._jumphost_keys:
+                return self._jumphost_keys[remote_path]
+            try:
+                local_key_path = os.path.join(
+                    self._key_temp_dir(), remote_path.strip("/").replace("/", "_"))
+                sftp = self.jump_client.open_sftp()
+                try:
+                    sftp.get(remote_path, local_key_path)
+                finally:
+                    sftp.close()
+                os.chmod(local_key_path, 0o600)
+                self._jumphost_keys[remote_path] = local_key_path
+                logger.info(f"已从跳转服务器取回节点私钥 {remote_path} -> {local_key_path}")
+                return local_key_path
+            except Exception as e:
+                logger.warning(
+                    f"跳转服务器上取不到私钥 {remote_path}（{e}），改用自动探测到的跳转服务器私钥")
+                return None
+
+    def _jumphost_path(self, key_path: str) -> str:
+        """把节点配置里的私钥路径换成跳转服务器上的绝对路径（展开 `~`）"""
+        if not key_path.startswith("~"):
+            return key_path
+        username = self.jumphost_config.get("username", "ubuntu") if self.jumphost_config else "ubuntu"
+        home = "/root" if username == "root" else f"/home/{username}"
+        return home + key_path[1:]
+
+    def _loadable_private_key(self, key_path: str) -> Optional[str]:
+        """确认 private_key 是控制机上能直接加载的文件，返回可用的路径
+
+        PROXY 模式下，调用方传入的 private_key 如果不是本机密钥，它是跳转服务器上的
+        路径（节点配置 node_batch.auth_template.private_key / nodes[].private_key），
+        取回本地副本再用；取不到就回退到默认私钥（自动探测到的跳转服务器私钥）。
+        DIRECT 模式下工具就跑在跳转服务器上，路径原样可用。
+        """
+        if not self.is_proxy_mode or self._is_local_key(key_path):
+            return key_path
+        return self._jumphost_private_key(key_path) or self._default_private_key
+
+    def _is_local_key(self, key_path: str) -> bool:
+        """该路径是否已经是控制机上的文件（默认私钥、已取回的副本、登录跳转服务器用的本机私钥）"""
+        if key_path == self._default_private_key:
+            return True
+        if self.jumphost_config and key_path == self.jumphost_config.get("private_key"):
+            return True
+        return key_path in self._jumphost_keys.values()
 
     def disconnect_jumphost(self):
         """断开跳转服务器连接"""
@@ -563,6 +675,7 @@ class SSHManager:
             except Exception as e:
                 logger.debug(f"清理临时密钥目录失败: {e}")
             self._jumphost_key_temp_dir = None
+            self._jumphost_keys.clear()  # 副本已删除，路径不能再复用
 
         # 再断开跳转服务器
         if self.jump_client:
@@ -594,10 +707,10 @@ class SSHManager:
             username = self._default_username
         if password is None:
             password = self._default_password
-        # 仅当调用方未显式提供密码时，才使用默认私钥
-        # 如果显式提供了密码，说明要用密码认证，不应被默认私钥覆盖
-        if private_key is None and password is None:
-            private_key = self._default_private_key
+        # 调用方给的私钥先记着，等跳转服务器连上之后再处理：
+        # PROXY 下它可能是跳转服务器上的路径，取回副本要有 SFTP 通道；
+        # 默认私钥也要等连上跳转服务器后才换成跳转服务器私钥的本地副本
+        requested_key = private_key
 
         conn_key = f"{username}@{host}:{port}"
 
@@ -613,7 +726,15 @@ class SSHManager:
         # 确保跳转服务器已连接
         if self.jumphost_config and not self._jump_connected:
             if not self.connect_jumphost(timeout):
+                self._set_connect_error("跳转服务器连接失败")
                 return None
+
+        if requested_key is not None:
+            private_key = self._loadable_private_key(requested_key)
+        # 仅当调用方未显式提供私钥和密码时，才使用默认私钥
+        # 如果显式提供了密码，说明要用密码认证，不应被默认私钥覆盖
+        elif password is None:
+            private_key = self._default_private_key
 
         # 创建新连接
         conn = SSHConnection(
@@ -629,7 +750,22 @@ class SSHManager:
             self.connections[conn_key] = conn
             return conn
         else:
+            self._set_connect_error(getattr(conn, "last_error", None))
             return None
+
+    def _set_connect_error(self, reason: Optional[str]) -> None:
+        """记录本线程最近一次建连失败的原因"""
+        self._conn_error.last = reason
+
+    def _not_connected_stderr(self) -> str:
+        """建连失败时写进 SSHResult.stderr 的内容（带上真正的原因）
+
+        paramiko 的报错原来只进 ssh_manager 自己的日志，不进部署日志；
+        步骤拿到的只有一句"无法建立SSH连接"，事后看日志文件不知道为什么连不上。
+        """
+        err = getattr(self, "_conn_error", None)
+        reason = getattr(err, "last", None)
+        return f"无法建立SSH连接: {reason}" if reason else "无法建立SSH连接"
 
     def execute_on_host(self, host: str, command: str,
                         port: int = 22,
@@ -678,7 +814,7 @@ class SSHManager:
                 success=False,
                 exit_code=-1,
                 stdout="",
-                stderr="无法建立SSH连接",
+                stderr=self._not_connected_stderr(),
                 host=host,
                 command=command
             )
@@ -776,7 +912,7 @@ class SSHManager:
         )
 
         if not conn:
-            logger.error(f"无法连接到主机: {host}")
+            logger.error(f"无法连接到主机 {username}@{host}: {self._not_connected_stderr()}")
             return False
 
         try:
@@ -946,9 +1082,7 @@ class SSHManager:
 
         try:
             stdin, stdout, stderr = self.jump_client.exec_command(command, timeout=timeout)
-            exit_code = stdout.channel.recv_exit_status()
-            stdout_str = stdout.read().decode('utf-8', errors='replace')
-            stderr_str = stderr.read().decode('utf-8', errors='replace')
+            stdout_str, stderr_str, exit_code = self._read_command_output(stdout, stderr)
 
             return SSHResult(
                 success=exit_code == 0,
@@ -984,6 +1118,7 @@ class SSHManager:
             except Exception as e:
                 logger.debug(f"清理临时密钥目录失败: {e}")
             self._jumphost_key_temp_dir = None
+            self._jumphost_keys.clear()  # 副本已删除，路径不能再复用
 
         if self.jump_client:
             self.jump_client.close()

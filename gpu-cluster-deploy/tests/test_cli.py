@@ -185,7 +185,7 @@ class TestExecutionResult:
         """测试结果耗时计算"""
         start = datetime(2026, 2, 25, 10, 0, 0)
         end = datetime(2026, 2, 25, 10, 5, 30)
-        result = ExecutionResult(start_time=start, end_time=end)
+        result = ExecutionResult(success=True, start_time=start, end_time=end)
 
         assert result.duration_seconds == 330.0
 
@@ -229,9 +229,8 @@ class TestExecutionController:
         assert controller._module_manager is None
         assert controller._logger is None
 
-    @patch('src.cli.execution_controller.ConfigLoader')
-    def test_get_status(self, mock_loader_class):
-        """测试获取状态"""
+    def test_get_status(self):
+        """测试获取状态（未开始执行时为 idle，没有结果）"""
         config = CLIConfig()
         controller = ExecutionController(config)
 

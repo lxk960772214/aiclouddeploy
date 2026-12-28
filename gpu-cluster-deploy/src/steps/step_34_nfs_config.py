@@ -175,9 +175,15 @@ class NFSConfig(BaseStep):
             else:
                 self.logger.info(f"[{server_ip}] exports条目已存在: {client_ip}，跳过")
 
-        # 重启NFS服务
-        restart_nfs_cmd = "systemctl restart nfs-server && systemctl enable nfs-server && exportfs -arv"
-        server_result = self.execute_on_host(server_ip, restart_nfs_cmd, sudo=True)
+        # 热刷新exports，不重启nfs-server：重启会让所有存量客户端（含工具外节点）的NFS IO
+        # 进入宽限期，hard挂载的读写会卡住；exportfs -rav 原子重读 /etc/exports，已有挂载不受影响。
+        # 服务未运行时才启动；开机自启仅在未启用时设置
+        refresh_nfs_cmd = (
+            "(systemctl is-active nfs-server >/dev/null 2>&1 || systemctl start nfs-server) && "
+            "exportfs -rav && "
+            "(systemctl is-enabled nfs-server >/dev/null 2>&1 || systemctl enable nfs-server)"
+        )
+        server_result = self.execute_on_host(server_ip, refresh_nfs_cmd, sudo=True)
         results[server_ip] = {"success": server_result.get("success", False), "server": server_result}
 
         # 2. 配置NFS客户端
