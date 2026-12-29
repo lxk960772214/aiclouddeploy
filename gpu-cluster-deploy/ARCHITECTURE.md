@@ -69,6 +69,9 @@
 | 健康节点报"GPU 没有NVLink连接" | `nvlink --status` 的输出不带对端 GPU，匹配 "to GPU N" 的正则永远不命中 | NVLink 对端取 `nvidia-smi topo -m` 矩阵；见 step_00 常见坑 5 |
 | 批量配置（`storage_template`）没写 `format_disk`，step 06 却格式化了盘 | 加载器对 `storage_template` 默认 True，`nodes[].storage` 默认 False，文档写的是 false | 破坏性开关的默认值在所有配置路径上一致且取安全的一侧；见 step_06 常见坑（2026-12-01） |
 | 存储配置写错（`raid10` 只给 2 块盘、类型拼错）加载时不报错 | 模型按 `StorageType` 枚举比较，加载器给的是字符串，校验恒不命中；且批量节点不查存储 | 模型字段是"加载器给字符串、手工构造给枚举"的混合形态时，比较和序列化都要兼容；校验要覆盖所有配置写法；见 step_06 常见坑（2026-12-01） |
+| 节点上是 RAID10，配置改成 RAID1（成员盘不变）却报"已配置"、重跑也直接沿用 | step 06 用子串判断级别，`"Raid Level : raid1"` 是 `"Raid Level : raid10"` 的一部分 | 解析 `mdadm --detail` 按整行精确取值（`_raid_field`）；RAID 级别只在 `StorageConfig` 定义一处；见 step_06 常见坑（2026-12-29） |
+| `mdadm --create` 报 `Device or resource busy`，而 lsblk 没有挂载点、holders 为空、fuser 也没有结果 | 盘上的文件系统被 `umount -l`（惰性卸载）摘掉了挂载点，内核仍持有它（常见来源：目录被本机 NFS 导出，nfsd 一直持有） | 以"能否独占打开"判断盘是否可用，并在清盘之前预检；查不到占用者时提示惰性卸载；见 step_06 常见坑（2026-12-29） |
+| `filesystem: xfs` 加 `format_disk: true`：RAID 创建成功，格式化报 `mkfs.xfs: invalid option -- 'F'` | 强制覆盖的开关写死成 `-F`（那是 mkfs.ext4 的），mkfs.xfs 是小写 `-f` | 开关按文件系统从 `StorageConfig.MKFS_FORCE_FLAGS` 取；只支持 ext4 / xfs，别的值在加载配置时报错；见 step_06 常见坑（2026-12-29） |
 | 节点命令里出现控制机本地路径 | 节点侧目录写成了不带 `/` 的占位符（`${work_dir}/x`），被当相对路径拼上项目根目录 | 占位符在 isabs 判断之前展开，解析不了就加载期报错（原则19）；见"test_packages 目录配置" |
 | RDMA 带宽测试耗时是预期的两倍 | `post_check()` 里又调了一次 `execute()` | post_check 只做只读校验，不重跑 execute；见 step_0c 常见坑 2 |
 | 200G 网卡做 RDMA 带宽测试，全部判为不达标 | 没配 `theoretical_bandwidth_gbps`，默认按 400 Gbps 判定 | 阈值必须与被测网卡线速一致；不配 compute 段默认 400、配了不填默认 100；见 step_0c |
@@ -375,9 +378,9 @@ is_configured 检查项:
 ## step_06 磁盘挂载 (step_6_disk_mount.py)
 
 ```
-存储类型:
+存储类型（RAID 级别只定义在 StorageConfig.RAID_LEVELS，步骤取 storage.raid_level）:
   single → _mount_single_disk: 检查设备 → 卸载现有挂载 → 条件格式化 → fstab → mount
-  raid1/raid10 → _mount_raid: 完整流程如下
+  raid0/raid1/raid5/raid10 → _mount_raid: 各级别的创建、格式化、挂载流程相同，完整流程如下
 
 _mount_raid 完整流程:
   1. 检查所有设备存在
@@ -385,11 +388,12 @@ _mount_raid 完整流程:
   3. 检查现有 RAID 是否匹配配置（级别+成员数）
      匹配且 format_disk=false → 直接使用
      不匹配或 format_disk=true → 重建
-  4. 停止旧 RAID → 卸载成员设备挂载(_unmount_device_partitions) → 清除分区表(_wipe_devices)
+  4. 停止旧 RAID → 逐块做独占打开预检(_check_device_claimable，打不开就中止，一块盘都不动)
+     → 卸载成员设备挂载(_unmount_device_partitions) → 清除分区表(_wipe_devices)
   5. mdadm --create --run（立即启动不等同步）
   6. mdadm --detail --scan > /etc/mdadm/mdadm.conf（覆盖，不追加）
   7. update-initramfs -u（确保重启后RAID自动装配）
-  8. 条件格式化 mkfs.ext4
+  8. 条件格式化 mkfs（ext4 用 -F 强制覆盖，xfs 用 -f）
   9. 清理旧 fstab 条目 → 写入新 fstab 条目（UUID）
   10. mount -a → df -h 验证
 
@@ -413,6 +417,12 @@ is_configured 检查项:
 > **常见坑 (2026-12-01)：批量配置漏写 format_disk 等于同意清盘**: `nodes[].storage` 不写 `format_disk` 时默认 False，但 ConfigLoader 对 `node_batch.storage_template` 默认的是 True——和数据类、另一条路径、文档里写的"默认 false"全部相反。用批量配置的集群只要漏写这一项，step 06 就会按格式化执行（现有配置都显式写了，尚未实际触发）。修复原则：破坏性开关的默认值在所有配置路径上必须一致且取安全的一侧；新增一条加载配置层面的回归测试（`test_format_disk_default_in_storage_template`）——此前只测了数据类默认值和 `nodes[]`，这个 True 一直没被测到（原则14 的延伸：守卫的默认值和守卫本身同样重要）。
 
 > **常见坑 (2026-12-01)：`StorageConfig` 的校验形同虚设**: ConfigLoader 把 `storage.type` 存成字符串，而模型里的 `_validate()` 和 `to_dict()` 按 `StorageType` 枚举比较——`"raid10" in (StorageType.RAID1, StorageType.RAID10)` 恒为 False，所以 `validate()` 对真实配置从不报错（raid10 只给 2 块盘也能通过）；`to_dict()` 则直接抛 `'str' object has no attribute 'value'`。step 06 自己按 `.value` 字符串比较，部署路径不受影响。修复原则：模型字段如果是"加载器给字符串、手工构造给枚举"的混合形态，比较和序列化两种都要兼容，或让加载器统一给枚举。`to_dict()` 已修。`_validate()` 同日修好：兼容字符串和枚举两种类型，未知类型直接报错；同时发现 `validate()` 只在"逐个写 nodes[]"的分支里调用它，批量节点（共享 storage_template）的存储配置从来没被校验过——现在两种写法都查，按内容去重、同一种错误只报一次。修好后对 14 份现有集群配置（25 个带存储的节点）只读核对，全部通过。配套回归测试 `tests/test_batch_config.py::TestStorageValidation`。
+
+> **常见坑 (2026-12-29)：节点上的 RAID10 被当成配置里的 RAID1**: 配置从 `raid10` 改成 `raid1`、成员盘不变（4 块）时，`is_configured()` 报"已正确挂载"、重跑被跳过；`format_disk=false` 时 `_mount_raid` 也报"已存在且配置正确，直接使用"。根因：两处都用子串判断级别，`"Raid Level : raid1"` 是 `"Raid Level : raid10"` 的一部分（原则 6 的同一类问题，出在 `mdadm --detail` 的输出上）。修复原则：解析 `mdadm --detail` 统一经 `_raid_field` 按整行精确取值；步骤里不再逐处罗列 RAID 类型清单——级别只定义在 `StorageConfig`（`StorageType` / `MIN_DEVICES` / `RAID_LEVELS`），步骤取 `storage.raid_level`，`TestStorageValidation.test_raid_tables_cover_every_type` 核对三张表一致。这次是随新增 RAID0 / RAID5 一起改的：此前执行、已配置检查、后置检查三处各写了一份 `1 if raid1 else 10`，加一个级别要同时改对三处。回归测试 `tests/test_disk_mount_step.py`。
+
+> **常见坑 (2026-12-29，sailisi-zg3 节点 100.125.0.72)：`mdadm --create` 报 busy，而一切查得到的检查都是干净的**: `/dev/nvme1n1` 上原有 XFS 挂在 `/data1`，`umount` 报 busy 后用 `umount -l` 摘掉。此后 `lsblk`、`/sys/block/*/holders`、所有挂载命名空间的挂载表、`fuser -m` 以及全部进程的 fd / cwd / mmap 里都查不到占用，`mdadm --create` 却打不开它。根因：`/data1` 是本机的 NFS 导出目录，内核的 nfsd 持有这个挂载；惰性卸载只是把挂载点从挂载表里摘掉，持有者还在，文件系统无法释放，块设备就一直是独占状态。这类引用属于内核线程，所有面向进程的检查都看不到。修复原则：(1) 判断"盘能不能交给 mdadm"以**能否独占打开**为准（与 `mdadm --create` 打开成员盘的方式相同），不以"没有子设备、没有挂载点"为准；(2) 预检放在任何清盘动作之前——这次 nvme0n1 的签名已经被清掉，才发现 nvme1n1 用不了；(3) 预检不过时列出查得到的占用来源（内核持有者、各命名空间的挂载点、交换分区、NFS 导出），都查不到时明确提示惰性卸载；(4) `create` 失败的 stderr 写进错误信息，不能只留在日志里。节点侧的解除办法：停掉 nfs-server（它没有别的导出时），仍然不行就重启节点。`umount` 报 busy 时不要用 `-l` 掩盖，先处理占用者。
+
+> **常见坑 (2026-12-29)：xfs 阵列格式化报 `mkfs.xfs: invalid option -- 'F'`**: RAID 创建成功之后，`mkfs.xfs -F /dev/md0` 退出码 1。根因：单盘和 RAID 两条路径都把强制覆盖的开关写死成 `-F`，那是 mkfs.ext4 的写法，mkfs.xfs 是小写 `-f`；此前真实集群只用过 ext4，xfs 配置又都是 `format_disk: false`，这条路径从未在节点上执行过。修复原则：随程序而异的参数写进一张表（`StorageConfig.MKFS_FORCE_FLAGS`），命令统一由 `_mkfs_command` 生成；`filesystem` 只接受表里的值，写了别的在加载配置时报错，不留到节点上才失败；回归测试对 xfs / ext4、单盘 / RAID 四种组合逐一核对发出的命令。
 
 ## step_08 rc-local (step_8_rc_local.py)
 
@@ -888,7 +898,7 @@ run() → pre_check → check_all_configured → execute → post_check
 11. **新配置字段必须有消费方**: ConfigLoader 解析了但不被任何运行时逻辑使用的字段（如曾经的 `nfs.server`、`SSHKeyConfig.private_key/public_key`），要么补上消费逻辑、要么删掉。留着它等于给未来的配置错误埋雷
 12. **上传与命令同通道**: `put_file`/文件传输必须复用命令执行的隧道连接和认证（`conn.put_file`），不得依赖"跳板机上原生 scp"这类需要额外前提（免密分发）的旁路；调用方传认证参数时密码/密钥/用户名要与 `execute_on_host` 完全对齐（来源：2026-09-07 上传事故）
 13. **SSH 通道内 pkill -f 必须防自杀**: 远程执行的多行脚本中，`pkill -f <模式>` 的模式串若出现在脚本文本里（bash -c 的命令行=脚本文本），会把执行脚本的 bash 自己杀掉，表现为 exit_code=-1、stdout/stderr 全空的秒退。一律写 `[x]模式` 方括号形式；脚本结尾的验证标记用肯定式判定（必须看到标记），禁止"没看到 X 就算成功"（来源：2026-09-11 step 22 事故）
-14. **破坏性开关的守卫必须在破坏动作之前且覆盖全部路径**: wipefs/dd/mkfs/mdadm create 这类不可逆操作的开关（如 format_disk=false）必须在进入清场流程前拦截，且单盘/RAID 等所有代码路径语义一致；"设备不干净"时先分层释放占用（挂载→LVM/dm→兜底强制移除）再清盘（来源：2026-09-11 step 06 事故）
+14. **破坏性开关的守卫必须在破坏动作之前且覆盖全部路径**: wipefs/dd/mkfs/mdadm create 这类不可逆操作的开关（如 format_disk=false）必须在进入清场流程前拦截，且单盘/RAID 等所有代码路径语义一致；"设备不干净"时先分层释放占用（挂载→LVM/dm→兜底强制移除）再清盘（来源：2026-09-11 step 06 事故）。"能否交给 mdadm"以独占打开能否成功为准，占用来源还要算上惰性卸载（`umount -l`）之后仍被内核持有的文件系统（如 NFS 导出目录），这类引用在 lsblk / holders / fuser 里都看不到；预检放在清盘之前（2026-12-29）
 15. **"已配置"必须包含持续性保障**: 对依赖重启后重建的配置（RDMA 改名、开机自愈脚本、systemd unit），`is_configured` 只查当前结果不算完成——脚本/unit 的存在性属于目标状态的一部分，否则"手工/部分达成结果"的节点会被幂等跳过，重启后状态丢失（来源：2026-09-12 step 26 事故）
 16. **运行态改名必须有自愈来源**: 改名/改号类操作（RDMA 设备、网络接口）不要硬编码"当次发现的映射"，持久化脚本每次运行时按稳定锚点（如 IP 规划）重新推导目标——重启后枚举顺序变化、换卡、机型差异都不会破坏收敛；校验用正则前缀匹配而非与带后缀的实际值全等（`$2` 是 `mlx5_0/1`，与 `mlx5_0/` 永不相等）（来源：2026-09-12 step 26 事故）
 17. **配置读取方式必须与数据结构一致，读不到要显式暴露**: 配置对象是 dict 就用 `.get()`，是 dataclass 才用 `getattr()`——对 dict 做 getattr 会静默返回默认值，让显式配置（`keep.lock_version: true`）整体失效且无任何报错（step 16 锁定从未执行，2026-10-19 修复）。配套要求：阈值类常量（如 openssh 的 MIN_SAFE_VERSION）优先从 versions.yaml 读，类常量只做兜底；远程命令的 stderr/退出码必须落日志，不允许只靠"事后复检"反推成败（step 4 升级失败无日志可查）

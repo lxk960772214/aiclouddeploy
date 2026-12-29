@@ -57,7 +57,7 @@ node_batch:
 
   # 存储配置模板（应用到所有批量节点）
   # 单盘写法：type: "single" + device: "/dev/nvme0n1"
-  # RAID 写法：type: raid1 | raid10 + devices 列表（如下）
+  # RAID 写法：type: raid0 | raid1 | raid5 | raid10 + devices 列表（如下）
   storage_template:
     type: raid10
     devices:
@@ -105,7 +105,7 @@ nodes:
       - time_server
       - cpu_node
     storage:
-      type: "raid10"         # single | raid1 | raid10
+      type: "raid10"         # single | raid0 | raid1 | raid5 | raid10
       devices:
         - "/dev/nvme0n1"
         - "/dev/nvme1n1"
@@ -137,7 +137,7 @@ nodes:
       - gpu_node          # 只运行测试，不参与编译
       - test_compile           # 添加额外角色
     storage:
-      type: "single"           # single | raid1 | raid10
+      type: "single"           # single | raid0 | raid1 | raid5 | raid10
       devices:
         - "/dev/nvme0n1"
       mount_point: "/data"

@@ -7,6 +7,25 @@ from src.steps.base import BaseStep, StepResult, StepStatus
 from src.models.cluster import StorageConfig, StorageType
 
 
+def _raid_field(raid_output: str, field: str) -> Optional[str]:
+    """从 mdadm --detail 的输出里取一个字段的值（如 "Raid Level"、"State"），没有这一行返回 None。
+
+    字段按整行精确匹配，不能用子串："Raid Level : raid1" 是 "Raid Level : raid10"
+    的一部分，用 in 判断会把节点上的 RAID10 当成配置里的 RAID1。
+    """
+    for line in raid_output.split("\n"):
+        if line.strip().startswith(field + " :"):
+            return line.split(":", 1)[1].strip()
+    return None
+
+
+def _mkfs_command(filesystem: str, device: str) -> str:
+    """格式化命令。强制覆盖的开关因文件系统而异（StorageConfig.MKFS_FORCE_FLAGS）：
+    mkfs.ext4 是 -F，mkfs.xfs 是 -f。曾经两处都写死成 `-F`，配 xfs 时在节点上报
+    invalid option -- 'F'（2026-12-29）"""
+    return f"mkfs.{filesystem} {StorageConfig.MKFS_FORCE_FLAGS[filesystem]} {device}"
+
+
 class DiskMount(BaseStep):
     """挂载数据盘"""
 
@@ -56,7 +75,7 @@ class DiskMount(BaseStep):
             # format_disk=true：无条件按配置的 filesystem 重新格式化
             # （即便设备已格式化也重新格式化，确保类型与配置一致）
             self.logger.info(f"[{host}] 格式化设备 {device} 为 {filesystem}（format_disk=true）")
-            format_cmd = f"mkfs.{filesystem} -F {device}"
+            format_cmd = _mkfs_command(filesystem, device)
             format_result = self.execute_on_host(host, format_cmd, sudo=True)
             results["format"] = format_result
             if not format_result["success"]:
@@ -302,6 +321,83 @@ class DiskMount(BaseStep):
                 return False
         return True
 
+    # 以独占方式打开盘后立即关闭，不写入任何数据。mdadm --create 就是以这种方式打开
+    # 成员盘的，打不开就报 "Device or resource busy"。
+    # 退出码：0 可以独占打开；16 被占用（EBUSY）；其它值表示预检本身没能执行
+    _CLAIM_PROBE = (
+        "python3 -c 'import os, sys\n"
+        "try:\n"
+        "    os.close(os.open(sys.argv[1], os.O_RDWR | os.O_EXCL))\n"
+        "except OSError as e:\n"
+        "    sys.exit(16 if e.errno == 16 else 17)' {device}"
+    )
+
+    def _check_device_claimable(self, host: str, device: str) -> tuple:
+        """mdadm --create 能否打开这块盘（只打开不写入）。返回 (是否可用, 不可用时的说明)。
+
+        预检本身没能执行（如节点上没有 python3）时按可用处理并告警：
+        mdadm --create 还会给出它自己的报错。
+        """
+        result = self.execute_on_host(host, self._CLAIM_PROBE.format(device=device), sudo=True)
+        if result["success"]:
+            return True, ""
+        if result.get("exit_code") != 16:
+            stderr = str(result.get("stderr") or "").strip() or "无输出"
+            self.logger.warning(f"[{host}] 无法对 {device} 做独占打开预检（退出码 {result.get('exit_code')}）: {stderr}")
+            return True, ""
+        return False, (
+            f"{device} 无法独占打开（Device or resource busy）。mdadm --create 以同样的方式打开成员盘，"
+            f"所以在这里中止，没有改动任何成员盘。{self._describe_device_holders(host, device)}"
+        )
+
+    def _describe_device_holders(self, host: str, device: str) -> str:
+        """能查到的占用来源（只读），以及都查不到时的说明"""
+        name = device.replace("/dev/", "")
+        found = []
+
+        def lines(cmd: str) -> List[str]:
+            output = self.execute_on_host(host, cmd, sudo=True).get("stdout", "")
+            return [line.strip() for line in output.split("\n") if line.strip()]
+
+        holders = lines(f"ls /sys/block/{name}/holders/ 2>/dev/null")
+        if holders:
+            found.append(f"内核持有者 {', '.join(holders)}")
+
+        # 设备号（如 259:0）在所有挂载命名空间的挂载表里查找挂载点
+        majmin = self.execute_on_host(host, f"lsblk -dn -o MAJ:MIN {device}", sudo=True).get("stdout", "").strip()
+        if majmin:
+            mounts = lines(f"grep -h ' {majmin} ' /proc/[0-9]*/mountinfo 2>/dev/null | cut -d' ' -f5 | sort -u | head -5")
+            if mounts:
+                found.append(f"挂载点（含其它挂载命名空间）{', '.join(mounts)}")
+
+        swaps = lines(f"grep '^{device}' /proc/swaps | cut -d' ' -f1")
+        if swaps:
+            found.append(f"交换分区 {', '.join(swaps)}")
+
+        exports = lines("grep -v '^#' /proc/fs/nfs/exports 2>/dev/null | cut -f1 | sort -u")
+        if exports:
+            found.append(f"本机 NFS 导出 {', '.join(exports)}")
+
+        if found:
+            visible = "能查到的占用：" + "；".join(found) + "。"
+        else:
+            visible = ("lsblk、/sys/block 的 holders、各挂载命名空间的挂载表和交换分区里都查不到占用。"
+                       "这通常是 umount -l（惰性卸载）留下的文件系统引用：挂载点已经从挂载表里消失，"
+                       "内核仍然持有这个文件系统，常见来源是目录曾被 NFS 导出。")
+        return (
+            f"{visible}先解除占用再重新运行（NFS 导出目录被 nfsd 持有时停掉 nfs-server 可以释放，"
+            "仍然不行就需要重启节点）。"
+        )
+
+    def _describe_create_failure(self, host: str, devices: List[str], create_result: Dict[str, Any]) -> str:
+        """mdadm --create 失败的原因；成员盘被占用时附上占用来源"""
+        stderr = str(create_result.get("stderr") or "").strip().replace("\n", "; ")
+        error = f"RAID创建失败: {stderr}" if stderr else "RAID创建失败"
+        busy = [dev for dev in devices if dev in stderr]
+        if busy:
+            error += " " + self._describe_device_holders(host, busy[0])
+        return error
+
     def _install_mdadm(self, host: str) -> bool:
         """安装 mdadm 工具"""
         check_cmd = "which mdadm 2>/dev/null"
@@ -341,20 +437,11 @@ class DiskMount(BaseStep):
 
         if "State :" in raid_output:
             raid_exists = True
-            # 检查 RAID 是否与配置匹配
-            raid_level_str = f"Raid Level : raid{raid_level}"
-            if raid_level_str in raid_output:
-                # 检查成员设备数量
-                expected_count = len(devices)
-                for line in raid_output.split("\n"):
-                    if "Raid Devices :" in line:
-                        try:
-                            actual_count = int(line.split(":")[1].strip())
-                            if actual_count == expected_count:
-                                raid_correct = True
-                        except (ValueError, IndexError):
-                            pass
-                        break
+            # 检查 RAID 是否与配置匹配：级别和成员设备数都要相等
+            raid_correct = (
+                _raid_field(raid_output, "Raid Level") == f"raid{raid_level}"
+                and _raid_field(raid_output, "Raid Devices") == str(len(devices))
+            )
 
         if raid_exists and raid_correct and not format_disk:
             # RAID 已存在且正确，且不需要格式化 → 直接使用
@@ -387,6 +474,16 @@ class DiskMount(BaseStep):
                 import time
                 time.sleep(2)
 
+            # 卸载和清盘之前，先确认每块成员盘都能被独占打开——mdadm --create 就是这样打开
+            # 成员盘的。必须早于任何清盘动作，否则会出现"一块成员盘已经被清空，另一块却
+            # 因为被占用而创建失败"（2026-12-29）。它能发现 lsblk 看不到的一类占用：
+            # umount -l（惰性卸载）之后仍被内核持有的文件系统
+            for dev in devices:
+                claimable, reason = self._check_device_claimable(host, dev)
+                if not claimable:
+                    self.logger.error(f"[{host}] {reason}")
+                    return {"success": False, "error": reason, "results": results}
+
             # 4. 卸载所有成员设备上的现有挂载，并释放 LVM/dm 占用
             self.logger.info(f"[{host}] 卸载成员设备上的现有挂载")
             for dev in devices:
@@ -413,7 +510,8 @@ class DiskMount(BaseStep):
             results["create_raid"] = create_result
 
             if not create_result["success"]:
-                return {"success": False, "error": "RAID创建失败", "results": results}
+                return {"success": False, "error": self._describe_create_failure(host, devices, create_result),
+                        "results": results}
 
             # 7. 保存 RAID 配置
             self.logger.info(f"[{host}] 保存 RAID 配置")
@@ -450,7 +548,7 @@ class DiskMount(BaseStep):
         if format_disk:
             # format_disk=true：无条件按配置的 filesystem 重新格式化
             self.logger.info(f"[{host}] 格式化RAID设备 {raid_device} 为 {filesystem}（format_disk=true）")
-            format_cmd = f"mkfs.{filesystem} -F {raid_device}"
+            format_cmd = _mkfs_command(filesystem, raid_device)
             format_result = self.execute_on_host(host, format_cmd, sudo=True, timeout=600)
             results["format"] = format_result
             if not format_result["success"]:
@@ -592,7 +690,7 @@ class DiskMount(BaseStep):
                 filesystem = storage.filesystem if hasattr(storage, 'filesystem') else "ext4"
                 format_disk = storage.format_disk if hasattr(storage, 'format_disk') else False
 
-                if storage.type == StorageType.SINGLE.value or storage.type == "single":
+                if storage.type_name == StorageType.SINGLE.value:
                     result = self._mount_single_disk(
                         host,
                         storage.device,
@@ -600,12 +698,11 @@ class DiskMount(BaseStep):
                         filesystem,
                         format_disk
                     )
-                elif storage.type in [StorageType.RAID1.value, StorageType.RAID10.value, "raid1", "raid10"]:
-                    raid_level = 1 if storage.type in ["raid1", StorageType.RAID1.value] else 10
+                elif storage.raid_level is not None:
                     result = self._mount_raid(
                         host,
                         storage.devices,
-                        raid_level,
+                        storage.raid_level,
                         storage.mount_point,
                         filesystem,
                         format_disk
@@ -666,7 +763,7 @@ class DiskMount(BaseStep):
         mount_point = storage.mount_point
 
         # RAID 模式额外检查
-        if storage.type in [StorageType.RAID1.value, StorageType.RAID10.value, "raid1", "raid10"]:
+        if storage.raid_level is not None:
             raid_device = "/dev/md0"
 
             # 检查 RAID 设备是否存在且正常
@@ -677,34 +774,19 @@ class DiskMount(BaseStep):
             if "RAID_NOT_FOUND" in raid_output or "State :" not in raid_output:
                 return False, f"RAID设备 {raid_device} 不存在"
 
-            # 检查 RAID 级别是否匹配
-            raid_level = 1 if storage.type in ["raid1", StorageType.RAID1.value] else 10
-            raid_level_str = f"raid{raid_level}"
-            if f"Raid Level : {raid_level_str}" not in raid_output:
+            # 检查 RAID 级别是否匹配（整行精确比较，见 _raid_field）
+            raid_level_str = f"raid{storage.raid_level}"
+            if _raid_field(raid_output, "Raid Level") != raid_level_str:
                 return False, f"RAID级别不匹配 (期望: {raid_level_str})"
 
             # 检查 RAID 状态（clean 或 active 都算正常）
-            state_ok = False
-            for line in raid_output.split("\n"):
-                if "State :" in line:
-                    state = line.split(":")[1].strip()
-                    if state in ("clean", "active", "active, resyncing", "clean, resyncing"):
-                        state_ok = True
-                    break
-            if not state_ok:
-                return False, f"RAID状态异常"
+            if _raid_field(raid_output, "State") not in ("clean", "active", "active, resyncing", "clean, resyncing"):
+                return False, "RAID状态异常"
 
             # 检查成员设备数量
-            expected_count = len(storage.devices)
-            for line in raid_output.split("\n"):
-                if "Raid Devices :" in line:
-                    try:
-                        actual_count = int(line.split(":")[1].strip())
-                        if actual_count != expected_count:
-                            return False, f"RAID成员数量不匹配 (期望: {expected_count}, 实际: {actual_count})"
-                    except (ValueError, IndexError):
-                        pass
-                    break
+            actual_count = _raid_field(raid_output, "Raid Devices")
+            if actual_count != str(len(storage.devices)):
+                return False, f"RAID成员数量不匹配 (期望: {len(storage.devices)}, 实际: {actual_count})"
 
         # 检查挂载点
         mount_cmd = f"mountpoint -q {mount_point} && echo 'mounted' || echo 'not_mounted'"
@@ -736,7 +818,7 @@ class DiskMount(BaseStep):
                     return False
 
                 # RAID 模式额外验证
-                if node.storage.type in [StorageType.RAID1.value, StorageType.RAID10.value, "raid1", "raid10"]:
+                if node.storage.raid_level is not None:
                     raid_cmd = "mdadm --detail /dev/md0 2>/dev/null || echo 'FAIL'"
                     raid_result = self.execute_on_host(host, raid_cmd, sudo=True)
                     if "FAIL" in raid_result.get("stdout", ""):

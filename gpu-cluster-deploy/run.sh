@@ -9,7 +9,7 @@ source .venv/bin/activate
 # export UV_DEFAULT_INDEX=https://mirrors.aliyun.com/pypi/simple
 #uv pip install -r requirements.txt
 export PYTHONPATH=$(pwd):$PYTHONPATH
-export NODE="config/cluster-xihu-5090.yaml"
+export NODE="config/cluster-sailisi-zg3.yaml"
 # export NODE="config/cluster-biyadi-zg2.yaml"
 
 
@@ -26,7 +26,7 @@ export NODE="config/cluster-xihu-5090.yaml"
 
 # 磁盘 
 # 06 挂载磁盘 34 配置nfs
-# python src/main.py --config $NODE --step 06 
+python src/main.py --config $NODE --step 06 
 # python src/main.py --config $NODE --step 34
 
 # 网络
@@ -58,11 +58,11 @@ export NODE="config/cluster-xihu-5090.yaml"
 #STREAM 内存带宽测试（源码包：packages/STREAM-master.zip）
 # python src/main.py --config $NODE --step 46
 #单节点nccltest测试
-python src/main.py --config $NODE --step 41
+# python src/main.py --config $NODE --step 41
 #多节点nccltest测试
 # python src/main.py --config $NODE --step 45
 #GPUburn（不指定档位时只测 Tensor Core）
-python src/main.py --config $NODE --step 44 --gpuburn-modes tc                      # 只测 Tensor Core
+# python src/main.py --config $NODE --step 44 --gpuburn-modes tc                      # 只测 Tensor Core
 # python src/main.py --config $NODE --step 44 --gpuburn-modes dp --gpuburn-modes sp --gpuburn-modes tc   # 三档都测
 
 

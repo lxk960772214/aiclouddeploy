@@ -15,6 +15,7 @@ from config_loader import (
     ConfigLoader, NodeBatchConfig, StorageConfig,
     NodeConfig, NodeAuthConfig, ClusterConfig
 )
+from src.models.cluster import StorageType
 
 
 class TestNodeBatchConfig(unittest.TestCase):
@@ -492,11 +493,15 @@ node_batch:
         return self.BATCH + "  storage_template:\n" + storage_yaml
 
     def test_valid_storage_passes(self):
-        """合法配置不报错：单盘、raid1 两块、raid10 四块"""
+        """合法配置不报错：单盘、raid0 两块、raid1 两块、raid5 三块、raid10 四块"""
         self.assertEqual(self._validate(self._batch_storage(
             '    type: "single"\n    device: "/dev/nvme0n1"\n')), [])
         self.assertEqual(self._validate(self._batch_storage(
+            '    type: "raid0"\n    devices: ["/dev/a", "/dev/b"]\n')), [])
+        self.assertEqual(self._validate(self._batch_storage(
             '    type: "raid1"\n    devices: ["/dev/a", "/dev/b"]\n')), [])
+        self.assertEqual(self._validate(self._batch_storage(
+            '    type: "raid5"\n    devices: ["/dev/a", "/dev/b", "/dev/c"]\n')), [])
         self.assertEqual(self._validate(self._batch_storage(
             '    type: "raid10"\n    devices: ["/dev/a", "/dev/b", "/dev/c", "/dev/d"]\n')), [])
 
@@ -505,11 +510,23 @@ node_batch:
         self.assertEqual(len(errors), 1)   # 3 台节点共用模板，同一种错误只报一次
         self.assertIn("节点 node01 的存储配置错误: single 模式需要指定 device 或 devices", errors[0])
 
+    def test_raid0_with_one_device(self):
+        errors = self._validate(self._batch_storage(
+            '    type: "raid0"\n    devices: ["/dev/a"]\n'))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("raid0 模式需要至少 2 个设备，当前只有 1 个", errors[0])
+
     def test_raid1_with_one_device(self):
         errors = self._validate(self._batch_storage(
             '    type: "raid1"\n    devices: ["/dev/a"]\n'))
         self.assertEqual(len(errors), 1)
         self.assertIn("raid1 模式需要至少 2 个设备，当前只有 1 个", errors[0])
+
+    def test_raid5_with_two_devices(self):
+        errors = self._validate(self._batch_storage(
+            '    type: "raid5"\n    devices: ["/dev/a", "/dev/b"]\n'))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("raid5 模式需要至少 3 个设备，当前只有 2 个", errors[0])
 
     def test_raid10_with_three_devices(self):
         errors = self._validate(self._batch_storage(
@@ -519,9 +536,34 @@ node_batch:
 
     def test_unknown_type(self):
         errors = self._validate(self._batch_storage(
-            '    type: "raid5"\n    devices: ["/dev/a", "/dev/b", "/dev/c"]\n'))
+            '    type: "raidz"\n    devices: ["/dev/a", "/dev/b", "/dev/c"]\n'))
         self.assertEqual(len(errors), 1)
-        self.assertIn("未知的存储类型: raid5", errors[0])
+        self.assertIn("未知的存储类型: raidz（可选 single / raid0 / raid1 / raid5 / raid10）", errors[0])
+
+    def test_raid_tables_cover_every_type(self):
+        """StorageType 的每个成员都在最少盘数表里，除 single 外都有 mdadm 级别。
+
+        新增级别时漏掉任何一张表，步骤 06 就会把它当成未知类型
+        """
+        names = sorted(member.value for member in StorageType)
+        self.assertEqual(sorted(StorageConfig.MIN_DEVICES), names)
+        self.assertEqual(sorted(StorageConfig.RAID_LEVELS), [name for name in names if name != "single"])
+
+        # 类型写成字符串（YAML 加载）和 StorageType 枚举（手工构造）都要能取到级别
+        self.assertEqual(StorageConfig(type="raid0", devices=["/dev/a", "/dev/b"]).raid_level, 0)
+        self.assertEqual(StorageConfig(type="raid5", devices=["/dev/a", "/dev/b", "/dev/c"]).raid_level, 5)
+        self.assertEqual(StorageConfig(type="raid10", devices=["/dev/a", "/dev/b", "/dev/c", "/dev/d"]).raid_level, 10)
+        self.assertEqual(StorageConfig(type=StorageType.RAID1, devices=["/dev/a", "/dev/b"]).raid_level, 1)
+        self.assertIsNone(StorageConfig(type=StorageType.SINGLE, device="/dev/a").raid_level)
+        self.assertIsNone(StorageConfig(type="raidz").raid_level)
+
+    def test_unsupported_filesystem(self):
+        """只支持 ext4 和 xfs，各自的 mkfs 强制覆盖开关不同；写了别的在加载配置时报错"""
+        errors = self._validate(self._batch_storage(
+            '    type: "raid0"\n    devices: ["/dev/a", "/dev/b"]\n    filesystem: "btrfs"\n'))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("不支持的 filesystem: btrfs（可选 ext4 / xfs）", errors[0])
+        self.assertEqual(StorageConfig.MKFS_FORCE_FLAGS, {"ext4": "-F", "xfs": "-f"})
 
     def test_individual_nodes_are_validated_too(self):
         """逐个写的 nodes[] 同样校验"""

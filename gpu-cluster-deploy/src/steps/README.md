@@ -55,7 +55,7 @@ run() → pre_check → is_configured（逐节点） → execute → post_check
 | ID | 名称 | sudo | 重启 | 说明 |
 |----|------|:----:|:----:|------|
 | 05 | 设置 sudo 免密 | 是 | 否 | |
-| 06 | 挂载数据盘 | 是 | 否 | 单盘 / RAID1 / RAID10；⚠️ 受 `format_disk` 控制，会清盘 |
+| 06 | 挂载数据盘 | 是 | 否 | 单盘 / RAID0 / RAID1 / RAID5 / RAID10；⚠️ 受 `format_disk` 控制，会清盘 |
 | 07 | 设置 MSR | 是 | 否 | 5090 + Intel 5 代 CPU 机型 |
 | 08 | 配置 rc.local | 是 | 否 | |
 | 15 | 禁止系统自动更新 | 是 | 否 | |

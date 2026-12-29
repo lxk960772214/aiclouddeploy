@@ -21,7 +21,9 @@ class NodeRole(Enum):
 class StorageType(Enum):
     """存储类型"""
     SINGLE = "single"
+    RAID0 = "raid0"
     RAID1 = "raid1"
+    RAID5 = "raid5"
     RAID10 = "raid10"
 
 
@@ -75,28 +77,47 @@ class StorageConfig:
     filesystem: str = "ext4"
     format_disk: bool = False  # 是否格式化磁盘（默认不格式化，防止数据丢失）
 
+    # 各类型的最少设备数，以及 RAID 类型对应的 mdadm 级别。新增 RAID 级别时
+    # StorageType 和这两张表都要加（tests/test_batch_config.py 核对三者一致）；
+    # 步骤 06 的挂载、已配置检查、后置检查都从 raid_level 取级别
+    MIN_DEVICES = {"single": 1, "raid0": 2, "raid1": 2, "raid5": 3, "raid10": 4}
+    RAID_LEVELS = {"raid0": 0, "raid1": 1, "raid5": 5, "raid10": 10}
+    # 支持的文件系统，以及各自 mkfs 的强制覆盖开关：mkfs.ext4 是 -F（大写），mkfs.xfs 是 -f
+    # （小写）。写成不一样会在节点上报 invalid option；写了别的文件系统在加载配置时报错
+    MKFS_FORCE_FLAGS = {"ext4": "-F", "xfs": "-f"}
+
+    @property
+    def type_name(self) -> str:
+        """存储类型的字符串形式（从 YAML 加载时是字符串，手工构造时可能是 StorageType）"""
+        return self.type.value if isinstance(self.type, StorageType) else self.type
+
+    @property
+    def raid_level(self) -> Optional[int]:
+        """RAID 类型对应的 mdadm 级别；单盘或不认识的类型返回 None"""
+        return self.RAID_LEVELS.get(self.type_name)
+
     def _validate(self):
         """验证存储配置（ConfigLoader.validate 调用）
 
         type 从 YAML 加载时是字符串，手工构造时可能是 StorageType，两种都要认。
         曾经只和 StorageType 枚举比较，对真实配置恒不命中，等于没有校验。
         """
-        storage_type = self.type.value if isinstance(self.type, StorageType) else self.type
-        min_devices = {"single": 1, "raid1": 2, "raid10": 4}.get(storage_type)
+        storage_type = self.type_name
+        min_devices = self.MIN_DEVICES.get(storage_type)
         if min_devices is None:
-            raise ValueError(f"未知的存储类型: {storage_type}（可选 single / raid1 / raid10）")
+            raise ValueError(f"未知的存储类型: {storage_type}（可选 {' / '.join(self.MIN_DEVICES)}）")
         device_count = len(self.devices) if self.devices else (1 if self.device else 0)
         if device_count < min_devices:
             if storage_type == "single":
                 raise ValueError("single 模式需要指定 device 或 devices")
             raise ValueError(
                 f"{storage_type} 模式需要至少 {min_devices} 个设备，当前只有 {device_count} 个")
+        if self.filesystem not in self.MKFS_FORCE_FLAGS:
+            raise ValueError(f"不支持的 filesystem: {self.filesystem}（可选 {' / '.join(self.MKFS_FORCE_FLAGS)}）")
 
     def to_dict(self) -> Dict:
-        # ConfigLoader 从 YAML 加载时 type 是字符串，手工构造时才可能是 StorageType 枚举
-        storage_type = self.type.value if isinstance(self.type, StorageType) else self.type
         return {
-            "type": storage_type,
+            "type": self.type_name,
             "device": self.device,
             "devices": self.devices,
             "mount_point": self.mount_point,

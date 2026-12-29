@@ -37,6 +37,7 @@ pytest tests --tb=short --durations=10         # 排查失败：精简堆栈 + �
 | `test_package_manager.py` | `package_manager.py`：下载、断点续传监控、校验和（下载用假进程，不出网） |
 | `test_sudo_strategy.py` | sudo 包装策略：root 不包、非 root 包、命令转义 |
 | `test_kdump_step.py` | step 35：kdump 的配置过程与生效判定、`versions.yaml` 的 `kdump` 段、最终验证对"只差重启"的处理；发到节点上的脚本在本机的 sh / bash / dash 里真实执行一遍（`step_35_kdump.py` + `config_loader.py` + `utils/kdump_spec.py` + `step_final_verification.py`） |
+| `test_disk_mount_step.py` | step 06：RAID0 / RAID1 / RAID5 / RAID10 创建时发出的命令、已配置检查、后置检查；节点上的 RAID10 不能被当成配置里的 RAID1；清盘之前的成员盘独占打开预检（被占用时一块盘都不动、列出占用来源、提示惰性卸载），探测命令在本机真实执行（假节点，不连机器；`step_6_disk_mount.py` + `models/cluster.py`） |
 | `test_cli.py` | `--new-cli` 的执行控制器、结果对象、进度报告 |
 | `test_module_manager.py` | 模块化框架：注册表、管理器、执行计划、步骤适配器 |
 | `test_bench_parsers.py` | `utils/bench_parsers.py`：STREAM / cuBLAS / NCCL-Tests / sysbench / GPU-Burn 输出的解析与判定（样本含节点上的真实日志） |
