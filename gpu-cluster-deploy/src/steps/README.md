@@ -14,7 +14,7 @@ run() → pre_check → is_configured（逐节点） → execute → post_check
 ```
 
 - 所有节点 `is_configured()` 都返回 True 时整步跳过。True 只能表示"目标状态已达成"或"明确无需动作"，"找不到 / 检查异常 / 无法判断"一律返回 False。
-- 只读检查和每次都要跑的测试步骤设 `skip_if_configured = False`（现有：00、0b、40 到 47、99）。0c 没实现 `is_configured`，默认恒为 False，也是每次都执行。
+- 只读检查和每次都要跑的测试步骤设 `skip_if_configured = False`（现有：00、0a、0b、40 到 47、99）。0c 没实现 `is_configured`，默认恒为 False，也是每次都执行。
   测试步骤的 `is_configured()` 即使回答"测试工具已存在"，也不会因此跳过——2026-12-22 之前 40 / 42 / 43 就是因为这一点，在装过工具的节点上报"已配置，跳过"而不测试（`ARCHITECTURE.md`"性能测试步骤"常见坑 4）。
 - `post_check()` 只做只读校验，不要在里面重跑 `execute()`。
 
@@ -22,7 +22,7 @@ run() → pre_check → is_configured（逐节点） → execute → post_check
 
 ## 阶段与步骤
 
-不带 `--step` / `--phase` 运行时，按阶段 0 到 6 依次执行，最后跑 99。
+不带 `--step` / `--phase` 运行时，按阶段 0 到 6 依次执行，最后跑 99。阶段 8（性能测试）和 9（输出报告）不在完整部署里，要用 `--phase 8`、`--phase 9` 单独执行。
 
 **阶段 0 · 预检查**
 
@@ -45,6 +45,9 @@ run() → pre_check → is_configured（逐节点） → execute → post_check
 
 | ID | 名称 | sudo | 重启 | 说明 |
 |----|------|:----:|:----:|------|
+| 0a | 节点连通性测试 | 否 | 否 | 只读；只登录每台节点执行一条查询命令，确认登录用户（以及与它不同的部署用户）能登录，不做任何配置 |
+| 0b | 网络连通性检查 | 否 | 否 | 节点间 ping、DNS、HTTP；见 `src/network/README.md` |
+| 0c | RDMA 网络测试 | 否 | 否 | 在节点上起 `ib_write_bw`；见 `src/network/README.md` |
 | 02 | 检查内核版本一致性 | 否 | 否 | |
 | 02b | 安装指定内核版本 | 是 | 是 | 仅 `kernel.mode: specify` 时 |
 | 03 | 检查 glibc 版本一致性 | 否 | 否 | |
@@ -64,14 +67,14 @@ run() → pre_check → is_configured（逐节点） → execute → post_check
 | 18 | 禁用 IPv6 | 是 | 否 | |
 | 19 | 触发 vmcore 日志和禁止系统休眠 | 是 | 否 | 让内核在进程挂死时 panic |
 | 35 | 配置 Kdump 崩溃转储 | 是 | 是 | 安装 kdump-tools，预留 crashkernel，panic 后生成 vmcore；重启后再运行一次本步骤确认生效 |
+| 12 | 设置 CPU 性能模式 | 是 | 否 | |
+| 13 | 设置文件描述符 | 是 | 否 | |
 
 **阶段 4 · 用户与权限**
 
 | ID | 名称 | sudo | 重启 | 说明 |
 |----|------|:----:|:----:|------|
 | 10 | 创建 ubuntu 用户 | 是 | 否 | uid / gid 1000 |
-| 12 | 设置 CPU 性能模式 | 是 | 否 | |
-| 13 | 设置文件描述符 | 是 | 否 | |
 
 **阶段 5 · GPU 与网络驱动**
 
@@ -101,13 +104,10 @@ run() → pre_check → is_configured（逐节点） → execute → post_check
 |----|------|:----:|:----:|------|
 | 99 | 最终验证 | 否 | 否 | 逐项检查各步骤的结果，生成报告 |
 
-**不在任何阶段，只响应显式 `--step`**
+**阶段 8 · 性能测试**（不在完整部署里，用 `--phase 8` 执行）
 
 | ID | 名称 | sudo | 重启 | 说明 |
 |----|------|:----:|:----:|------|
-| 0a | 节点连通性测试 | 否 | 否 | 只读；只登录每台节点执行一条查询命令，确认登录用户（以及与它不同的部署用户）能登录，不做任何配置 |
-| 0b | 网络连通性检查 | 否 | 否 | 节点间 ping、DNS、HTTP；见 `src/network/README.md` |
-| 0c | RDMA 网络测试 | 否 | 否 | 在节点上起 `ib_write_bw`；见 `src/network/README.md` |
 | 40 | CUBLAS 基准测试 | 否 | 否 | 每张卡 8 种精度；没有结果的带 `-p=0` 重试，仍没有则失败；卡间偏差超过 5% 提示慢卡 |
 | 41 | NCCL 单机多卡测试 | 是 | 否 | 默认测 all_reduce 和 alltoall；没有有效结果的原语算失败；档位见 `config/README.md` |
 | 42 | NCCL 显卡配对测试 | 否 | 否 | 相邻两卡一组；带宽不到最快一组 60% 的给出提示 |
@@ -115,6 +115,11 @@ run() → pre_check → is_configured（逐节点） → execute → post_check
 | 44 | GPU Burn 测试 | 否 | 否 | 默认只测 Tensor Core，可用 `gpuburn_modes` 或 `--gpuburn-modes` 选 dp / sp / tc；掉卡、计算错误或温度达到 90°C 判失败 |
 | 45 | NCCL 多节点测试 | 是 | 否 | 用 OpenMPI；4 个原语；先检查各节点的 nvidia-peermem |
 | 46 | STREAM 内存带宽测试 | 是 | 否 | CPU 内存带宽；按验收值或理论带宽利用率判定 |
+
+**阶段 9 · 输出报告**（不在完整部署里，用 `--phase 9` 执行）
+
+| ID | 名称 | sudo | 重启 | 说明 |
+|----|------|:----:|:----:|------|
 | 47 | 性能测试报告 | 否 | 否 | 汇总 40~46 的结果，逐项对比理论值和验收线，输出 Markdown 和 HTML；加 `--report-audience customer` 按客户口径生成：每项只列实测值和结论，结论由实测值与参照数据的差距得出（参照数据默认是工具里记录的 A100 测试结果，可用 `--report-baseline` 指定别的；目前只支持 A100）；原始数据打包到 `report/bundle_*.tar.gz`，拿到别的机器上可用 `python src/report/render.py` 重新生成 |
 
 性能测试步骤（40 到 46）的目录、参数和判定方式见 `config/README.md` 的 `test_packages` 一节；判定口径和实现约束见 [ARCHITECTURE.md](../../ARCHITECTURE.md) 的"性能测试步骤"和"性能测试报告"。

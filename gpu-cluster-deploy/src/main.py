@@ -91,7 +91,7 @@ def parse_args():
         "--phase", "-p",
         type=int,
         action="append",
-        help="只执行指定阶段（可多次指定）"
+        help="只执行指定阶段（可多次指定）；完整部署是阶段 0-6，7 是最终验证，8 性能测试，9 输出报告"
     )
 
     parser.add_argument(
@@ -206,8 +206,15 @@ def parse_args():
 class GPUClusterDeploy:
     """GPU集群部署主类"""
 
-    # --step 指定步骤执行时，这些步骤在日志器里归属的阶段编号（0~7 已被完整部署的阶段占用）
-    EXPLICIT_STEPS_PHASE = 8
+    # --step 指定步骤执行时，这些步骤在日志器里归属的阶段编号。
+    # 0~9 都是实际阶段（完整部署占用 0~7，性能测试 8，输出报告 9），所以取 10
+    EXPLICIT_STEPS_PHASE = 10
+
+    # 各阶段的名称，写进日志和进度报告；阶段里有哪些步骤见 run_phase 的 phase_steps
+    PHASE_NAMES = {
+        0: "设备检查", 1: "初始化", 2: "系统检查", 3: "系统配置", 4: "用户与权限",
+        5: "GPU 与网络驱动", 6: "高级配置", 7: "最终验证", 8: "性能测试", 9: "输出报告",
+    }
 
     def __init__(self, config_dir: str = "config", log_level: str = "INFO", log_dir: str = "logs",
                  config_file: str = None, versions_file: str = None):
@@ -340,12 +347,15 @@ class GPUClusterDeploy:
         phase_steps = {
             0: ["00"],  # 设备检查
             1: ["0d", "0e", "0f", "0g", "09", "01"],  # 初始化配置（SSH免密、禁密码、DNS、节点代理、hosts、依赖）
-            2: ["02", "02b", "03", "04"],  # 系统检查（内核、glibc、OpenSSH）
-            3: ["05", "06", "07", "08", "15", "16", "17", "18", "19", "35"],  # 系统基础配置
-            4: ["10", "12", "13"],  # 用户和权限配置
+            2: ["0a", "0b", "0c", "02", "02b", "03", "04"],  # 系统检查（节点连通性、网络连通性、RDMA 带宽；内核、glibc、OpenSSH）
+            3: ["05", "06", "07", "08", "15", "16", "17", "18", "19", "35", "12", "13"],  # 系统基础配置（含 CPU 性能模式、文件描述符）
+            4: ["10"],  # 用户和权限配置
             5: ["20", "21", "22", "23", "24", "25", "26", "27", "28"],  # GPU和网络驱动
             6: ["29", "30", "34"],  # 高级配置
             7: ["99"],  # 最终验证
+            # 下面的阶段不在完整部署里，只响应显式的 --phase
+            8: ["40", "41", "42", "43", "44", "45", "46"],  # 性能测试
+            9: ["47"],  # 输出报告（汇总 40~46 的测试结果）
         }
 
         steps = phase_steps.get(phase_id, [])
@@ -354,7 +364,7 @@ class GPUClusterDeploy:
             self.logger.warning(f"未找到阶段 {phase_id} 的步骤")
             return False
 
-        self.logger.start_phase(phase_id, f"Phase {phase_id}")
+        self.logger.start_phase(phase_id, self.PHASE_NAMES.get(phase_id, f"Phase {phase_id}"))
 
         success = True
         for step_id in steps:

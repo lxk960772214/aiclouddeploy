@@ -585,7 +585,7 @@ class TestRegistration:
         from src.steps.step_final_verification import FinalVerification
         import inspect
         phase_source = inspect.getsource(GPUClusterDeploy.run_phase)
-        assert '"18", "19", "35"]' in phase_source
+        assert '"18", "19", "35"' in phase_source    # 35 紧跟在 19 之后；2026-12-29 起阶段 3 的末尾还有 12、13
         names = [line for line in inspect.getsource(FinalVerification._check_all_steps).splitlines() if '"35"' in line]
         assert names and "Kdump" in names[0]
 

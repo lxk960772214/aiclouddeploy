@@ -5,7 +5,9 @@
 发出了哪些命令、怎样判定成功与失败。输出格式的样本复用 test_bench_parsers.py。
 """
 
+import inspect
 import os
+import re
 from unittest.mock import Mock, patch
 
 import pytest
@@ -570,6 +572,51 @@ class TestExplicitStepsPhase:
         phase = deploy.logger.phases[GPUClusterDeploy.EXPLICIT_STEPS_PHASE]
         assert phase.status == "failed" and phase.steps["43"].status == "failed"
         assert not deploy.steps["44"].ran.called
+
+
+class TestPhaseLayout:
+    """阶段里步骤的排列由 run_phase 中的 phase_steps 一张表定义。
+
+    2026-12-29 调整：0a / 0b / 0c 归入阶段 2 的最前面，12 / 13 从阶段 4 移到阶段 3 的末尾，
+    性能测试（40 到 46）归入新建的阶段 8，输出报告（47）归入新建的阶段 9。
+    """
+
+    def setup_method(self):
+        self.source = inspect.getsource(GPUClusterDeploy.run_phase)
+
+    def test_check_steps_open_phase_2(self):
+        assert '2: ["0a", "0b", "0c", "02", "02b", "03", "04"]' in self.source
+
+    def test_cpu_and_limits_are_in_phase_3_and_phase_4_only_creates_the_user(self):
+        assert '3: ["05", "06", "07", "08", "15", "16", "17", "18", "19", "35", "12", "13"]' in self.source
+        assert '4: ["10"]' in self.source
+
+    def test_performance_tests_and_report_have_their_own_phases(self):
+        assert '8: ["40", "41", "42", "43", "44", "45", "46"]' in self.source
+        assert '9: ["47"]' in self.source
+
+    def test_full_deployment_does_not_include_them(self):
+        """性能测试一次要几十分钟、会把 GPU 跑满，不能被默认流程带上"""
+        assert "range(0, 7)" in inspect.getsource(GPUClusterDeploy.run)
+
+    def test_registration_phase_of_explicit_steps_is_not_a_real_phase(self):
+        """--step 的登记阶段不能和任何实际阶段同号，否则 --step 的记录会和真实阶段混在一起"""
+        real_phases = {int(number) for number in re.findall(r"^\s+(\d+): \[", self.source, re.MULTILINE)}
+        assert real_phases == set(range(0, 10))
+        assert GPUClusterDeploy.EXPLICIT_STEPS_PHASE not in real_phases
+        assert set(GPUClusterDeploy.PHASE_NAMES) == real_phases    # 日志里显示的是阶段名称
+
+    def test_every_step_in_a_phase_exists(self):
+        """阶段表里写错 ID（比如 "0"）时，这一步在整个部署里就凭空消失"""
+        from src.steps import STEP_MAP
+
+        ids = []
+        for line in self.source.splitlines():
+            if re.match(r"^\s+\d+: \[", line):
+                ids.extend(re.findall(r'"([0-9][0-9a-z]*)"', line.split("#")[0]))
+        missing = [step_id for step_id in ids if step_id not in STEP_MAP]
+        assert missing == [] and "40" in ids and "12" in ids and "0a" in ids
+        assert len(ids) == len(set(ids)), "同一个步骤出现在了两个阶段里"
 
 
 # ---------------------------------------------------------------------------

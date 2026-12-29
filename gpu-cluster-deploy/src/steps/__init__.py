@@ -183,9 +183,9 @@ from .step_47_report import PerfReport
 ALL_STEPS = [
     # Phase 0: 设备检查（使用登录用户）
     Step0DeviceCheck,       # step_00: 设备一致性检查
-    NodeConnectivityTest,   # step_0a: 节点连通性测试（只读；只响应显式 --step 0a，不在任何 phase 里）
-    NetworkCheckStep,       # step_0b: 网络连通性检查
-    NetworkRDMATest,        # step_0c: RDMA网络测试（会跑 ib_write_bw，只响应显式 --step 0c，不在任何 phase 里）
+    NodeConnectivityTest,   # step_0a: 节点连通性测试（只读；阶段 2 的第一步）
+    NetworkCheckStep,       # step_0b: 网络连通性检查（阶段 2）
+    NetworkRDMATest,        # step_0c: RDMA网络测试（会跑 ib_write_bw；阶段 2）
     # Phase 1: 初始化配置（SSH免密优先，为后续pdsh批量执行做准备）
     SSHKeySetup,            # step_0d: 配置SSH免密（使用登录用户）
     DisablePasswordAuth,    # step_0e: 禁止SSH密码登录

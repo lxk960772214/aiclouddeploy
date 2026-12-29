@@ -205,20 +205,24 @@ cluster.yaml → ConfigLoader → ClusterConfig
 
 ```
 Phase 0: 设备检查  [00]
-Phase 1: 初始化    [0d→0e→0f→09→01]  ← 0d完成后才有免密，后续步骤依赖此；0f DNS在01安装依赖前配置
-Phase 2: 系统检查  [02,02b,03,04]
-Phase 3: 系统配置  [05,06,07,08,15,16,17,18,19,35]
-Phase 4: 用户权限  [10,12,13]
+Phase 1: 初始化    [0d→0e→0f→0g→09→01]  ← 0d完成后才有免密，后续步骤依赖此；0f DNS在01安装依赖前配置
+Phase 2: 系统检查  [0a,0b,0c,02,02b,03,04]
+Phase 3: 系统配置  [05,06,07,08,15,16,17,18,19,35,12,13]
+Phase 4: 用户权限  [10]
 Phase 5: GPU驱动   [20-28]
 Phase 6: 高级配置  [29,30,34]
 Phase 7: 验证      [99]
+Phase 8: 性能测试  [40-46]     ← 不在完整部署里，只响应 --phase 8
+Phase 9: 输出报告  [47]        ← 不在完整部署里，只响应 --phase 9
 ```
 
 > **依赖关系**: Phase 1 的 0d 是分水岭——0d 之前用密码/本机密钥连节点，0d 之后节点间免密互访。0f DNS 必须在 01 安装依赖之前，否则 apt 等包下载可能失败。
 
-> **--step 的 ID 校验 (2026-12-01)**: `--step` 传的 ID 不在 `STEP_MAP` 里时，main.py 在进 SSH 之前就报错并列出可用 ID。此前不认识的 ID 被静默跳过并报"部署成功"（run.sh 的 `--step 0` 就是这样空转了很久）。`STEP_MAP` 由 `ALL_STEPS` 生成——新步骤没进 `ALL_STEPS` 就等于不存在。0a/0b/0c 不在任何 phase 里，只响应显式 `--step`。
+> **--step 的 ID 校验 (2026-12-01)**: `--step` 传的 ID 不在 `STEP_MAP` 里时，main.py 在进 SSH 之前就报错并列出可用 ID。此前不认识的 ID 被静默跳过并报"部署成功"（run.sh 的 `--step 0` 就是这样空转了很久）。`STEP_MAP` 由 `ALL_STEPS` 生成——新步骤没进 `ALL_STEPS` 就等于不存在。每个步骤都能用 `--step` 单独执行，不论它是否属于某个 phase。
 
-> **--step 的阶段登记 (2026-12-22)**: 用 `--step` 指定步骤时，main.py 先开一个"指定步骤执行"阶段（编号 `GPUClusterDeploy.EXPLICIT_STEPS_PHASE` = 8，0 到 7 已被完整部署的阶段占用），步骤跑完后收尾。此前这种方式不开阶段：日志器每一步都告警"没有关联的阶段"，步骤的登记也被丢弃，进度报告和 HTML 报告里查不到这次跑了什么。测试步骤（40 到 46）不在任何 phase 里，全部走这条路径。
+> **--step 的阶段登记 (2026-12-22)**: 用 `--step` 指定步骤时，main.py 先开一个"指定步骤执行"阶段（编号 `GPUClusterDeploy.EXPLICIT_STEPS_PHASE` = 10：0 到 9 都是实际阶段——完整部署用 0 到 7，性能测试是 8，输出报告是 9），步骤跑完后收尾。此前这种方式不开阶段：日志器每一步都告警"没有关联的阶段"，步骤的登记也被丢弃，进度报告和 HTML 报告里查不到这次跑了什么。不属于任何 phase 的步骤全部走这条路径。
+
+> **阶段 8、9 (2026-12-29)**: 性能测试（40 到 46）归入阶段 8，输出报告（47）归入阶段 9，用 `--phase 8`、`--phase 9` 执行。完整部署仍然只跑 `range(0, 7)` 再加 99，这两个阶段不会被默认流程带上：性能测试一次要几十分钟、会把 GPU 跑满，只能由人显式发起。同一次调整里，0a / 0b / 0c 归入阶段 2 的最前面，12 / 13 从阶段 4 移到阶段 3 的末尾（它们之间以及与其它步骤的先后次序没有变化）。有一点后果：0c 进入完整部署后，RDMA 带宽测试发生在安装 Mellanox 驱动（阶段 5 的 20）之前，测的是节点上现有驱动栈的结果。阶段里步骤的排列只定义在 `phase_steps` 一张表里，名称在 `PHASE_NAMES`，`tests/test_test_steps.py::TestPhaseLayout` 把排列固定下来。
 
 ## step_00 设备一致性检查 (step_0_device_check.py)
 
@@ -254,7 +258,7 @@ MISMATCH  节点内设备编号不连续——只报"相邻两个现有编号之
 
 ## step_0a 节点连通性测试 (step_0a_connectivity_test.py)
 
-只回答一个问题：后续步骤用来登录节点的身份能不能登上每一台节点。节点上只执行 `echo 'connectivity_ok=yes' && hostname && id -un`，不写文件、不装软件、不使用 sudo。不在任何 phase 里，只响应显式 `--step 0a`。
+只回答一个问题：后续步骤用来登录节点的身份能不能登上每一台节点。节点上只执行 `echo 'connectivity_ok=yes' && hostname && id -un`，不写文件、不装软件、不使用 sudo。它是阶段 2（系统检查）的第一步，也可以用 `--step 0a` 单独执行。
 
 ```
 每台节点:
@@ -287,7 +291,7 @@ step_0c 的设备选择 (rdma_detector.select_roce_devices):
   两个默认值不一致，网卡不是 400G 时必须显式填，否则整批判为不达标
 ```
 
-> **常见坑 1（step_0c 从未注册）**: `NetworkRDMATest` 被 import、README 也列了 0c，但不在 `ALL_STEPS` 里，`--step 0c` 静默空转并报"部署成功"。修复原则：新步骤必须进 `ALL_STEPS`，`STEP_MAP` 由它生成（2026-12-01 已注册；它不在任何 phase 里，只响应显式 `--step 0c`）。
+> **常见坑 1（step_0c 从未注册）**: `NetworkRDMATest` 被 import、README 也列了 0c，但不在 `ALL_STEPS` 里，`--step 0c` 静默空转并报"部署成功"。修复原则：新步骤必须进 `ALL_STEPS`，`STEP_MAP` 由它生成（2026-12-01 已注册；2026-12-29 起归入阶段 2）。
 
 > **常见坑 2（整套带宽测试跑两遍）**: `post_check()` 里又调了一次 `execute()`，而 `BaseStep.run` 在执行成功后会调用 `post_check`，测试耗时翻倍且第二次的偶发失败会让步骤判失败。修复原则：`post_check` 只做只读校验，不得重跑 `execute()`（2026-12-01）。
 

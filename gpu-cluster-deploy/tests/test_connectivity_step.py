@@ -154,14 +154,12 @@ class TestRegistration(unittest.TestCase):
         self.assertEqual(get_step_category("step_0a"), StepCategory.NETWORK)
         self.assertEqual(step_adapter.get_step_category("0a"), step_adapter.ModuleCategory.NETWORK)
 
-    def test_not_in_any_phase(self):
-        """只响应显式的 --step 0a；按阶段的完整部署不经过它"""
+    def test_first_step_of_phase_2(self):
+        """阶段 2（系统检查）以连通性测试开始：先确认能登录、网络互通、RDMA 可用，再看内核、glibc、OpenSSH"""
         from src.main import GPUClusterDeploy
 
         phase_source = inspect.getsource(GPUClusterDeploy.run_phase)
-        for step_id in ("0a", "0b", "0c"):
-            self.assertNotIn(f'"{step_id}"', phase_source)
-        self.assertIn('"00"', phase_source)
+        self.assertIn('2: ["0a", "0b", "0c", "02", "02b", "03", "04"]', phase_source)
 
 
 if __name__ == "__main__":

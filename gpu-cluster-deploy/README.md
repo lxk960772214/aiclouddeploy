@@ -39,8 +39,8 @@ python src/main.py --config config/cluster-xxx.yaml --step 26 --step 27
 
 ```bash
 python src/main.py --config config/cluster-xxx.yaml --step 26 --step 27   # 指定步骤（可重复写多个）
-python src/main.py --config config/cluster-xxx.yaml --phase 5              # 指定阶段 0-6（可重复写多个）
-python src/main.py --config config/cluster-xxx.yaml                        # 都不带：按阶段 0-6 全量部署，结束后跑最终验证
+python src/main.py --config config/cluster-xxx.yaml --phase 5              # 指定阶段（可重复写多个）：0-6 配置，7 最终验证，8 性能测试，9 性能测试报告
+python src/main.py --config config/cluster-xxx.yaml                        # 都不带：按阶段 0-6 全量部署，结束后跑最终验证；性能测试和报告不含在内
 python src/main.py --config config/cluster-xxx.yaml --dry-run              # 只加载配置并打印摘要，不连机器
 python src/main.py --config config/cluster-xxx.yaml --report-only          # 只根据配置生成报告
 python src/main.py --config config/cluster-xxx.yaml --step 47 --report-audience customer  # 性能测试报告用客户口径（默认是内部口径），只测一台节点也能出报告
