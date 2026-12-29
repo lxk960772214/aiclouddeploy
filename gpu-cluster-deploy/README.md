@@ -81,6 +81,7 @@ gpu-cluster-deploy/
 - **格式化磁盘**：`format_disk` 默认 `false`，要格式化必须显式写 `true`。2026-12-01 之前 `storage_template` 不写时默认是 `true`，依赖这一点的旧配置要补上 `format_disk: true`。见 [config/README.md](config/README.md)。
 - **需要重启的步骤**（02b、20、21、22、28）：工具不会自动重启，执行后要人工重启节点。
 - **会改动节点状态且没有预览的步骤**：06 磁盘、0e 禁止密码登录、26 RDMA 改名。0c 和 40 到 46 会在节点上跑测试程序。47 只读取测试结果，在控制机上生成报告。
+- **只读的步骤**：0a 节点连通性测试（只登录节点执行一条查询命令）、00 设备一致性检查（读取 `/sys` 和 `nvidia-smi` 的查询结果）。它们不写节点上的文件、不装软件、不使用 sudo；SSH 登录本身会照常记入节点的登录日志。
 - **步骤 ID 写错**会在连集群之前报错，并列出可用 ID。
 - **"部署成功"不等于配置生效**：先看 `logs/` 里的日志，再按 [ARCHITECTURE.md](ARCHITECTURE.md) 的"陷阱速查索引"排查。
 - `logs/` 下每次运行生成一对 `deploy_<时间>.log` / `.jsonl`；进度报告是 `logs/progress_report.json`，HTML 报告是 `logs/deployment_report.html`。

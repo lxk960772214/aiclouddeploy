@@ -57,6 +57,7 @@ STEP_CATEGORY_MAP = {
     "step_34": ModuleCategory.STORAGE,
     # 0 系列预检查步骤（与 src/steps/__init__.py 的 STEP_METADATA 保持一致；
     # 不单列的话会被下面的 "step_0" 前缀兜底归成 SYSTEM）
+    "step_0a": ModuleCategory.NETWORK,
     "step_0b": ModuleCategory.NETWORK,
     "step_0c": ModuleCategory.NETWORK,
     "step_0e": ModuleCategory.SECURITY,

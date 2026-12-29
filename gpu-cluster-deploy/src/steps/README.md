@@ -105,6 +105,7 @@ run() → pre_check → is_configured（逐节点） → execute → post_check
 
 | ID | 名称 | sudo | 重启 | 说明 |
 |----|------|:----:|:----:|------|
+| 0a | 节点连通性测试 | 否 | 否 | 只读；只登录每台节点执行一条查询命令，确认登录用户（以及与它不同的部署用户）能登录，不做任何配置 |
 | 0b | 网络连通性检查 | 否 | 否 | 节点间 ping、DNS、HTTP；见 `src/network/README.md` |
 | 0c | RDMA 网络测试 | 否 | 否 | 在节点上起 `ib_write_bw`；见 `src/network/README.md` |
 | 40 | CUBLAS 基准测试 | 否 | 否 | 每张卡 8 种精度；没有结果的带 `-p=0` 重试，仍没有则失败；卡间偏差超过 5% 提示慢卡 |

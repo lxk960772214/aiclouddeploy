@@ -71,6 +71,8 @@ STEP_METADATA = {
     "step_34": {"category": StepCategory.STORAGE, "tags": ["nfs", "mount", "storage"]},
     # Device check (step_0)
     "step_0": {"category": StepCategory.SYSTEM, "tags": ["device", "check", "validation"]},
+    # Node connectivity test (step_0a)
+    "step_0a": {"category": StepCategory.NETWORK, "tags": ["network", "connectivity", "ssh", "check"]},
     # Network connectivity check (step_0b)
     "step_0b": {"category": StepCategory.NETWORK, "tags": ["network", "connectivity", "check"]},
     # RDMA network test (step_0c)
@@ -150,6 +152,9 @@ from .step_34_nfs_config import NFSConfig
 # Device check step
 from .step_0_device_check import Step0DeviceCheck
 
+# Node connectivity test (login probe only, read-only)
+from .step_0a_connectivity_test import NodeConnectivityTest
+
 # Network connectivity check step
 from .step_0b_network_check import NetworkCheckStep
 
@@ -178,6 +183,7 @@ from .step_47_report import PerfReport
 ALL_STEPS = [
     # Phase 0: 设备检查（使用登录用户）
     Step0DeviceCheck,       # step_00: 设备一致性检查
+    NodeConnectivityTest,   # step_0a: 节点连通性测试（只读；只响应显式 --step 0a，不在任何 phase 里）
     NetworkCheckStep,       # step_0b: 网络连通性检查
     NetworkRDMATest,        # step_0c: RDMA网络测试（会跑 ib_write_bw，只响应显式 --step 0c，不在任何 phase 里）
     # Phase 1: 初始化配置（SSH免密优先，为后续pdsh批量执行做准备）
@@ -244,6 +250,8 @@ __all__ = [
     'ALL_STEPS', 'STEP_MAP',
     # Device check
     'Step0DeviceCheck',
+    # Node connectivity test
+    'NodeConnectivityTest',
     # Network check
     'NetworkCheckStep',
     # RDMA network test

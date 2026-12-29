@@ -216,7 +216,7 @@ Phase 7: 验证      [99]
 
 > **依赖关系**: Phase 1 的 0d 是分水岭——0d 之前用密码/本机密钥连节点，0d 之后节点间免密互访。0f DNS 必须在 01 安装依赖之前，否则 apt 等包下载可能失败。
 
-> **--step 的 ID 校验 (2026-12-01)**: `--step` 传的 ID 不在 `STEP_MAP` 里时，main.py 在进 SSH 之前就报错并列出可用 ID。此前不认识的 ID 被静默跳过并报"部署成功"（run.sh 的 `--step 0` 就是这样空转了很久）。`STEP_MAP` 由 `ALL_STEPS` 生成——新步骤没进 `ALL_STEPS` 就等于不存在。0b/0c 不在任何 phase 里，只响应显式 `--step`。
+> **--step 的 ID 校验 (2026-12-01)**: `--step` 传的 ID 不在 `STEP_MAP` 里时，main.py 在进 SSH 之前就报错并列出可用 ID。此前不认识的 ID 被静默跳过并报"部署成功"（run.sh 的 `--step 0` 就是这样空转了很久）。`STEP_MAP` 由 `ALL_STEPS` 生成——新步骤没进 `ALL_STEPS` 就等于不存在。0a/0b/0c 不在任何 phase 里，只响应显式 `--step`。
 
 > **--step 的阶段登记 (2026-12-22)**: 用 `--step` 指定步骤时，main.py 先开一个"指定步骤执行"阶段（编号 `GPUClusterDeploy.EXPLICIT_STEPS_PHASE` = 8，0 到 7 已被完整部署的阶段占用），步骤跑完后收尾。此前这种方式不开阶段：日志器每一步都告警"没有关联的阶段"，步骤的登记也被丢弃，进度报告和 HTML 报告里查不到这次跑了什么。测试步骤（40 到 46）不在任何 phase 里，全部走这条路径。
 
@@ -249,6 +249,20 @@ MISMATCH  节点内设备编号不连续——只报"相邻两个现有编号之
 > **常见坑 5（健康节点报"GPU 没有NVLink连接"）**: 旧实现逐卡跑 `nvlink --status` 并匹配 `Link 0: 25 GB/s to GPU N`，而该命令的实际输出是 `Link N: 26.562 GB/s`，不带对端，从来没有匹配成功过。修复原则：GPU 之间的 NVLink 对端关系取自 `nvidia-smi topo -m` 矩阵（单元格 NV#；表头带 ANSI 转义和 NIC 列，按列位置取 GPU 列），每节点一条命令；矩阵读不出时用 `nvlink --status` 数激活链路兜底；只有"部分 GPU 没有 NVLink"才告警，整机没有是 PCIe 卡机型的正常形态（2026-12-01）。
 
 > **性能**: RDMA 设备的 NUMA 归属、NVLink 矩阵每节点各查一次。旧实现每块 GPU 都重查一遍全部 RDMA 设备，单节点约 160 条命令；修后 GPU 拓扑部分 3 台约 20 秒，step 00 整体（3 台）实测约 96 秒，其余时间花在 device_discovery 逐设备、逐网口的串行查询上。
+
+> **step 00 在节点上只做查询**: 全部命令以登录用户执行、不经过 sudo，分成三类——框架在每一步之前自带的连通性检查（`echo 'connectivity_check'`）、读取 `/sys` 下设备信息的 `ls` / `cat` / `readlink`、以及 `nvidia-smi` 的查询（`--query-gpu`、`topo -m`、`nvlink --status`）。修复建议只是报告文字，不执行。SSH 登录本身会记入节点的登录日志；日志和报告文件写在控制机上（2026-12-29 核对代码）。
+
+## step_0a 节点连通性测试 (step_0a_connectivity_test.py)
+
+只回答一个问题：后续步骤用来登录节点的身份能不能登上每一台节点。节点上只执行 `echo 'connectivity_ok=yes' && hostname && id -un`，不写文件、不装软件、不使用 sudo。不在任何 phase 里，只响应显式 `--step 0a`。
+
+```
+每台节点:
+  以登录用户探测一次；部署用户 ≠ 登录用户时再以部署用户探测一次
+  （后面的步骤都是以部署用户登录的，登录用户能连不代表部署用户也能，见"认证参数流转"常见坑 2）
+  成功 = 原样看到标记行（== 精确比较）；建连失败（exit_code=-1）和"命令执行了但没有输出"分开报告原因
+  任何一台登录不上 → 整步 FAILED；只读检查没有"已配置"状态，每次都执行（skip_if_configured = False）
+```
 
 ## step_0b / step_0c 网络检查与 RDMA 带宽测试 (network/)
 
